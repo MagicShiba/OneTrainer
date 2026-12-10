@@ -7,16 +7,42 @@ from modules.modelLoader.GenericLoRAModelLoader import make_lora_model_loader
 from modules.modelLoader.mixin.HFModelLoaderMixin import HFModelLoaderMixin
 from modules.modelLoader.mixin.LoRALoaderMixin import LoRALoaderMixin
 from modules.util.config.TrainConfig import QuantizationConfig
+from modules.util.convrot_quant_util import dequantize_file
+from modules.util.enum.DataType import DataType
 from modules.util.enum.ModelType import ModelType
+from modules.util.ideogram_single_file_util import (
+    read_safetensors_file,
+    text_encoder_state_dict_to_transformers,
+    transformer_config_from_state_dict,
+    transformer_state_dict_to_diffusers,
+    vae_config_from_state_dict,
+)
 from modules.util.ModelNames import ModelNames
 from modules.util.ModelWeightDtypes import ModelWeightDtypes
+
+import accelerate
+import huggingface_hub
+import torch
+from huggingface_hub import hf_hub_download
 
 from diffusers import (
     AutoencoderKLFlux2,
     FlowMatchEulerDiscreteScheduler,
     Ideogram4Transformer2DModel,
 )
-from transformers import AutoTokenizer, Qwen3VLModel
+from transformers import AutoTokenizer, Qwen3VLConfig, Qwen3VLModel
+
+# the text encoder is stock Qwen3-VL-8B-Instruct: a single-file text encoder has no config of its own, so the
+# config (and the tokenizer, when no base repository is given) comes from the public Qwen repo
+QWEN3_VL_TEXT_ENCODER_REPO = "Qwen/Qwen3-VL-8B-Instruct"
+
+# prefix a comfy VAE repack may carry in front of the diffusers key layout
+_VAE_PREFIXES = ("first_stage_model.", "vae.")
+
+
+def _sample_keys(keys: list[str], limit: int = 5) -> str:
+    shown = ", ".join(keys[:limit])
+    return shown + (f" (+{len(keys) - limit} more)" if len(keys) > limit else "")
 
 
 class IdeogramModelLoader(
@@ -106,6 +132,278 @@ class IdeogramModelLoader(
             vae_model_name,
         )
 
+    # ===== component files (one .safetensors per component) =====
+    #
+    # Ideogram has no diffusers ``from_single_file`` converter (upstream registers none for it), and its
+    # components are three different layouts, so one file cannot be handed to a single pipeline loader.
+    # Instead each component resolves on its own: the given file, else the base repository's subfolder.
+    # Only components actually given as files pay a conversion cost.
+
+    @staticmethod
+    def _is_single_file(name: str) -> bool:
+        return bool(name) and name.lower().endswith(".safetensors")
+
+    @staticmethod
+    def _resolve_single_file(name: str) -> str:
+        if os.path.isfile(name):
+            return name
+        parts = name.split("/")
+        if len(parts) < 3:
+            raise ValueError(
+                f"'{name}' is neither a local file nor an 'org/repo/file.safetensors' reference"
+            )
+        return hf_hub_download(repo_id="/".join(parts[:2]), filename="/".join(parts[2:]))
+
+    @staticmethod
+    def _uses_component_files(model_names: ModelNames) -> bool:
+        # a file anywhere, or any per-component override: the diffusers path below reads only the base
+        # repository, so an override given there would otherwise be silently ignored
+        return (
+            any(
+                IdeogramModelLoader._is_single_file(name) for name in (
+                    model_names.base_model,
+                    model_names.transformer_model,
+                    model_names.text_encoder_model,
+                    model_names.vae_model,
+                )
+            )
+            or bool(model_names.transformer_model)
+            or bool(model_names.text_encoder_model)
+            or bool(model_names.vae_model)
+        )
+
+    @staticmethod
+    def _base_is_source(base_model_name: str) -> bool:
+        """Whether the base model can supply the components that were not given as files."""
+        return bool(base_model_name) and not IdeogramModelLoader._is_single_file(base_model_name)
+
+    @staticmethod
+    def __assign_state_dict(module, state_dict: dict, label: str, ignore_missing_prefixes: tuple[str, ...] = ()):
+        # assign=True drops the checkpoint tensors straight into the meta module, so no second full copy of
+        # the weights is ever built; strict=False only so the two lists can be reported together with names
+        missing, unexpected = module.load_state_dict(state_dict, strict=False, assign=True)
+
+        unexpected = [key for key in unexpected if not key.startswith(ignore_missing_prefixes)]
+        missing = [key for key in missing if not key.startswith(ignore_missing_prefixes)]
+        if unexpected:
+            raise ValueError(f"{label} checkpoint has tensors the model does not have: {_sample_keys(unexpected)}")
+        if missing:
+            raise ValueError(f"{label} checkpoint is missing tensors: {_sample_keys(missing)}")
+
+    def __load_transformer_file(
+            self,
+            path: str,
+            dtype: DataType,
+            train_dtype: DataType,
+            quantization: QuantizationConfig,
+    ) -> Ideogram4Transformer2DModel:
+        path = self._resolve_single_file(path)
+        print(f"Loading transformer from {path}")
+
+        state_dict, dequantized = dequantize_file(path, torch.bfloat16)
+        if dequantized:
+            print(f"  - dequantized {dequantized} convrot quantized modules")
+
+        state_dict, dropped_reference = transformer_state_dict_to_diffusers(state_dict)
+        if dropped_reference:
+            print(
+                f"  - ignored {dropped_reference} reference-image tensors (text-to-image training only)"
+            )
+
+        config = transformer_config_from_state_dict(state_dict)
+        with accelerate.init_empty_weights():
+            transformer = Ideogram4Transformer2DModel(**config)
+        self.__assign_state_dict(transformer, state_dict, "transformer")
+
+        return self._convert_diffusers_sub_module_to_dtype(transformer, dtype, train_dtype, quantization)
+
+    def __load_text_encoder_file(
+            self,
+            path: str,
+            dtype: DataType,
+            train_dtype: DataType,
+    ) -> Qwen3VLModel:
+        path = self._resolve_single_file(path)
+        print(f"Loading text encoder from {path}")
+
+        state_dict, dequantized = dequantize_file(path, torch.bfloat16)
+        if dequantized:
+            print(f"  - dequantized {dequantized} convrot quantized modules")
+        state_dict = text_encoder_state_dict_to_transformers(state_dict)
+
+        config = Qwen3VLConfig.from_pretrained(
+            QWEN3_VL_TEXT_ENCODER_REPO,
+            token=huggingface_hub.get_token(),
+        )
+        with accelerate.init_empty_weights():
+            text_encoder = Qwen3VLModel(config)
+        # the vision tower is unused for text-to-image, and a repack may leave it out
+        self.__assign_state_dict(text_encoder, state_dict, "text encoder", ignore_missing_prefixes=("visual.",))
+
+        return self._convert_transformers_sub_module_to_dtype(text_encoder, dtype, train_dtype)
+
+    def __load_vae_file(
+            self,
+            path: str,
+            base_model_name: str,
+            dtype: DataType,
+            train_dtype: DataType,
+    ) -> AutoencoderKLFlux2:
+        path = self._resolve_single_file(path)
+        print(f"Loading VAE from {path}")
+
+        state_dict = read_safetensors_file(path)
+        for prefix in _VAE_PREFIXES:
+            if state_dict and all(key.startswith(prefix) for key in state_dict):
+                state_dict = {key[len(prefix):]: value for key, value in state_dict.items()}
+                break
+
+        if self._base_is_source(base_model_name):
+            # the base repository still owns the VAE config; the file only replaces the weights
+            config = AutoencoderKLFlux2.load_config(base_model_name, subfolder="vae")
+            with accelerate.init_empty_weights():
+                vae = AutoencoderKLFlux2.from_config(config)
+        else:
+            with accelerate.init_empty_weights():
+                vae = AutoencoderKLFlux2(**vae_config_from_state_dict(state_dict))
+
+        self.__assign_state_dict(vae, state_dict, "VAE")
+
+        return self._convert_diffusers_sub_module_to_dtype(vae, dtype, train_dtype)
+
+    def __load_component_files(
+            self,
+            model: IdeogramModel,
+            model_type: ModelType,
+            weight_dtypes: ModelWeightDtypes,
+            model_names: ModelNames,
+            quantization: QuantizationConfig,
+            stream_from_disk: bool,
+    ):
+        base_model_name = model_names.base_model
+        base_is_source = self._base_is_source(base_model_name)
+
+        if weight_dtypes.transformer.is_gguf():
+            raise ValueError("GGUF checkpoints are not supported for Ideogram")
+
+        if stream_from_disk:
+            # a single file has no shard index to stream from, and the dequant/convert passes need the
+            # tensors anyway; say so rather than silently ignoring the setting
+            print("stream from disk is not used for components loaded from a single file")
+
+        # transformer: explicit file, else explicit diffusers source, else the base model itself
+        if self._is_single_file(model_names.transformer_model) or (
+                self._is_single_file(base_model_name) and not model_names.transformer_model):
+            model.transformer = self.__load_transformer_file(
+                model_names.transformer_model or base_model_name,
+                weight_dtypes.transformer,
+                weight_dtypes.train_dtype,
+                quantization,
+            )
+            model.materialize_fn["transformer"] = None
+        elif model_names.transformer_model:
+            model.transformer, model.materialize_fn["transformer"] = self._load_diffusers_sub_module(
+                Ideogram4Transformer2DModel,
+                weight_dtypes.transformer,
+                weight_dtypes.train_dtype,
+                model_names.transformer_model,
+                None,
+                quantization,
+                stream_from_disk=stream_from_disk,
+            )
+        elif base_is_source:
+            model.transformer, model.materialize_fn["transformer"] = self._load_transformer(
+                Ideogram4Transformer2DModel,
+                weight_dtypes,
+                base_model_name,
+                "",
+                quantization,
+                stream_from_disk=stream_from_disk,
+            )
+        else:
+            raise ValueError("no transformer source: set a base model or a transformer file")
+
+        # text encoder
+        text_encoder_source = model_names.text_encoder_model or (base_model_name if base_is_source else "")
+        if self._is_single_file(text_encoder_source):
+            model.text_encoder = self.__load_text_encoder_file(
+                text_encoder_source,
+                weight_dtypes.text_encoder,
+                weight_dtypes.fallback_train_dtype,
+            )
+            model.materialize_fn["text_encoder"] = None
+        elif text_encoder_source:
+            model.text_encoder, model.materialize_fn["text_encoder"] = self._load_text_encoder(
+                Qwen3VLModel,
+                weight_dtypes.text_encoder,
+                weight_dtypes.fallback_train_dtype,
+                text_encoder_source,
+                "" if text_encoder_source != base_model_name else "text_encoder",
+                stream_from_disk=stream_from_disk,
+            )
+        else:
+            raise ValueError(
+                "no text encoder source: set a text encoder file, or a base model that contains one"
+            )
+
+        # tokenizer: a repository base owns one; a from-files run falls back to the public Qwen repo the
+        # text encoder is taken from
+        if base_is_source:
+            model.tokenizer = AutoTokenizer.from_pretrained(base_model_name, subfolder="tokenizer")
+        elif model_names.text_encoder_model and not self._is_single_file(model_names.text_encoder_model):
+            model.tokenizer = AutoTokenizer.from_pretrained(model_names.text_encoder_model)
+        else:
+            model.tokenizer = AutoTokenizer.from_pretrained(
+                QWEN3_VL_TEXT_ENCODER_REPO,
+                token=huggingface_hub.get_token(),
+            )
+
+        # scheduler: training samples the flow-matching timestep itself and the sampler overrides the sigmas,
+        # so without a repository to read the config from the defaults are all that is ever used
+        if base_is_source:
+            model.noise_scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
+                base_model_name,
+                subfolder="scheduler",
+            )
+        else:
+            model.noise_scheduler = FlowMatchEulerDiscreteScheduler()
+
+        # unconditional transformer: only a repository ships one; the 4.6 single-file releases do not
+        if model_names.include_unconditional_transformer and base_is_source:
+            model.unconditional_transformer, model.materialize_fn["unconditional_transformer"] = \
+                self._load_diffusers_sub_module(
+                    Ideogram4Transformer2DModel,
+                    weight_dtypes.unconditional_transformer,
+                    weight_dtypes.train_dtype,
+                    base_model_name,
+                    "unconditional_transformer",
+                    quantization,
+                    stream_from_disk=stream_from_disk,
+                )
+        else:
+            if model_names.include_unconditional_transformer:
+                print("no unconditional transformer available from component files, sampling will use plain CFG")
+            model.unconditional_transformer = None
+
+        # vae
+        vae_source = model_names.vae_model or (base_model_name if base_is_source else "")
+        if self._is_single_file(vae_source):
+            model.vae = self.__load_vae_file(
+                vae_source,
+                base_model_name,
+                weight_dtypes.vae,
+                weight_dtypes.train_dtype,
+            )
+        elif vae_source:
+            model.vae = self._load_diffusers_sub_module(
+                AutoencoderKLFlux2,
+                weight_dtypes.vae,
+                weight_dtypes.train_dtype,
+                vae_source,
+            )
+        else:
+            raise ValueError("no VAE source: set a VAE file, or a base model that contains one")
+
     def __load_safetensors(
             self,
             model: IdeogramModel,
@@ -115,7 +413,8 @@ class IdeogramModelLoader(
             quantization: QuantizationConfig,
     ):
         raise NotImplementedError(
-            "Loading single-file safetensors for Ideogram is not supported. Use the diffusers model instead."
+            "Loading single-file safetensors for Ideogram is not supported. "
+            "Set the model under 'Override Transformer' instead."
         )
 
     def load(
@@ -127,6 +426,16 @@ class IdeogramModelLoader(
             quantization: QuantizationConfig,
             stream_from_disk: bool = False,
     ):
+        # a component given as a file, or any per-component override, routes through the per-component
+        # loader; a plain diffusers repository (or a local diffusers folder) still takes the original path
+        # below. The branches are exclusive: falling back from a failed component load would only replace
+        # its error with a misleading "not a diffusers checkpoint" one.
+        if self._uses_component_files(model_names):
+            self.__load_component_files(
+                model, model_type, weight_dtypes, model_names, quantization, stream_from_disk,
+            )
+            return
+
         stacktraces = []
 
         try:

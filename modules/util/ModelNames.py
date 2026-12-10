@@ -18,6 +18,7 @@ class ModelNames:
             backup: str = "",
             prior_model: str = "",
             transformer_model: str = "",
+            text_encoder_model: str = "",
             effnet_encoder_model: str = "",
             decoder_model: str = "",
             text_encoder_4: str = "",
@@ -35,6 +36,7 @@ class ModelNames:
         self.backup = backup
         self.prior_model = prior_model
         self.transformer_model = transformer_model
+        self.text_encoder_model = text_encoder_model
         self.effnet_encoder_model = effnet_encoder_model
         self.decoder_model = decoder_model
         self.text_encoder_4 = text_encoder_4
@@ -56,6 +58,7 @@ class ModelNames:
         for attr, subdirs in (
             ("prior_model", ("prior",)),
             ("transformer_model", ("transformer",)),
+            ("text_encoder_model", ("text_encoder",)),
             ("text_encoder_4", ("text_encoder_4", "tokenizer_4")),
             ("vae_model", ("vae",)),
         ):

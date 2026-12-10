@@ -82,15 +82,28 @@ class BaseModelTabView:
 
         row = 5
         if "transformer" in parts and controller.supports_override_transformer():
-            self.components.label(frame, row, 0, "Override Transformer / GGUF",
-                                  tooltip="Can be used to override the transformer in the base model. Safetensors and GGUF files are supported, local and on Huggingface. If a GGUF file is used, the DataType must also be set to GGUF")
+            supports_gguf = not model_type.is_ideogram()
+            self.components.label(frame, row, 0, "Override Transformer" + (" / GGUF" if supports_gguf else ""),
+                                  tooltip="Can be used to override the transformer in the base model. Safetensors and GGUF files are supported, local and on Huggingface. If a GGUF file is used, the DataType must also be set to GGUF"
+                                          if supports_gguf else
+                                          "Single-file safetensors override for the transformer, local or on Huggingface. For Ideogram the file may be a bf16 release or an int8 convrot one; it is dequantized while loading. GGUF is not supported for this architecture.")
             self.components.path_entry(frame, row, 1, ui_state, "transformer.model_name",
                                        mode="file", path_modifier=path_util.json_path_modifier)
             row += 1
 
+        if controller.supports_override_text_encoder():
+            self.components.label(frame, row, 0, "Override Text Encoder",
+                                  tooltip="Single-file safetensors override for the text encoder, local or on Huggingface. Both bf16 and int8 convrot releases are accepted. The tokenizer is still taken from the base model, or from the public Qwen repository when the base model is a single file.")
+            self.components.path_entry(frame, row, 1, ui_state, "text_encoder.model_name",
+                                       mode="file", path_modifier=path_util.json_path_modifier)
+            row += 1
+
         if "vae" in parts:
+            single_file_vae = model_type.is_ideogram()
             self.components.label(frame, row, 0, "Override VAE",
-                                  tooltip="Directory or Hugging Face repository of a VAE model in diffusers format. Can be used to override the VAE included in the base model. Using a safetensor VAE file will cause an error that the model cannot be loaded.")
+                                  tooltip="Filename, directory or Hugging Face repository of a VAE model. Can be used to override the VAE included in the base model. A single .safetensors file is only supported for architectures whose loader converts it (Ideogram); elsewhere use a diffusers directory."
+                                          if single_file_vae else
+                                          "Directory or Hugging Face repository of a VAE model in diffusers format. Can be used to override the VAE included in the base model. Using a safetensor VAE file will cause an error that the model cannot be loaded.")
             self.components.path_entry(frame, row, 1, ui_state, "vae.model_name",
                                        mode="file", path_modifier=path_util.json_path_modifier)
             row += 1
@@ -177,7 +190,9 @@ class BaseModelTabView:
             part_dtype(denoiser, "Prior")
         else:
             transformer = denoiser == "transformer"
-            part_dtype(denoiser, "Transformer" if transformer else "UNet", a8=True, gguf=transformer)
+            # Ideogram's loader has no GGUF path: the single-file releases are safetensors only
+            part_dtype(denoiser, "Transformer" if transformer else "UNet", a8=True,
+                       gguf=transformer and not model_type.is_ideogram())
             self.components.labeled_field(frame, ui_state, row, self.components.options_kv, "quantization.fallback_dtype",
                                           "Fallback Data Type", "The weight data type used for layers excluded by the "
                                           "quantization layer filter. Can itself be a quantized type.",

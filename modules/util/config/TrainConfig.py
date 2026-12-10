@@ -1096,6 +1096,7 @@ class TrainConfig(BaseConfig):
             base_model=self.base_model_name,
             prior_model=self.prior.model_name,
             transformer_model=self.transformer.model_name,
+            text_encoder_model=self.text_encoder.model_name,
             effnet_encoder_model=self.effnet_encoder.model_name,
             decoder_model=self.decoder.model_name,
             text_encoder_4=self.text_encoder_4.model_name,

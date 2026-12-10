@@ -46,7 +46,8 @@ def build_muon_adam_key_fn(
                     'double_stream_blocks',
                     'single_stream_blocks',
                 ]
-            case ModelType.Z_IMAGE | ModelType.ERNIE | ModelType.IDEOGRAM_4:
+            case (ModelType.Z_IMAGE | ModelType.ERNIE | ModelType.IDEOGRAM_4
+                  | ModelType.IDEOGRAM_4_6):
                 default_patterns = [
                     'layers',
                     'refiner',

@@ -42,6 +42,7 @@ class BaseConvertModelUIView:
             ("Krea 2", ModelType.KREA_2),
             ("ZImage", ModelType.Z_IMAGE),
             ("Ideogram 4", ModelType.IDEOGRAM_4),
+            ("Ideogram 4.6", ModelType.IDEOGRAM_4_6),
         ], ui_state, "model_type", command=on_model_or_method_change)
 
         # training method

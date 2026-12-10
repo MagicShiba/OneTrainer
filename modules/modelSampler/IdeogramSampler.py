@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image as PILImage
 
 
+@factory.register(BaseModelSampler, ModelType.IDEOGRAM_4_6)
 @factory.register(BaseModelSampler, ModelType.IDEOGRAM_4)
 class IdeogramSampler(BaseModelSampler):
     def __init__(
@@ -131,10 +132,18 @@ class IdeogramSampler(BaseModelSampler):
             # upcast of neg_llm_features
             del text_features
 
-            # resolution-aware logit-normal Euler schedule (pipeline overrides the scheduler's default sigmas)
+            # resolution-aware logit-normal Euler schedule (pipeline overrides the scheduler's default sigmas).
+            # 4.6 is a distilled checkpoint tuned for 12 steps at mu 1.25 / std 2.25 with a gentler 0.25
+            # resolution slope; 4.0 uses mu 0 / std 1.5 and the pipeline's 0.5 slope.
             shift = parse_override_shift(override_shift)
-            schedule_mu = _resolution_aware_mu(height=height, width=width, base_mu=0.0) if shift is None else math.log(shift)
-            sigmas = _logit_normal_sigmas(diffusion_steps, schedule_mu, std=1.5, device=self.train_device)
+            if self.model_type.is_ideogram_4_6():
+                default_mu = 1.25 + 0.25 * math.log((height * width) / (512 * 512))
+                default_std = 2.25
+            else:
+                default_mu = _resolution_aware_mu(height=height, width=width, base_mu=0.0)
+                default_std = 1.5
+            schedule_mu = default_mu if shift is None else math.log(shift)
+            sigmas = _logit_normal_sigmas(diffusion_steps, schedule_mu, std=default_std, device=self.train_device)
             noise_scheduler.set_timesteps(sigmas=sigmas.tolist(), device=self.train_device)
             timesteps = noise_scheduler.timesteps
             num_train_timesteps = noise_scheduler.config.num_train_timesteps

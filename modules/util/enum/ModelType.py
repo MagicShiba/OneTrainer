@@ -48,6 +48,7 @@ class ModelType(Enum):
     ERNIE = 'ERNIE'
 
     IDEOGRAM_4 = 'IDEOGRAM_4'
+    IDEOGRAM_4_6 = 'IDEOGRAM_4_6'
 
     def __str__(self):
         return self.value
@@ -127,7 +128,12 @@ class ModelType(Enum):
         return self == ModelType.ERNIE
 
     def is_ideogram(self):
-        return self == ModelType.IDEOGRAM_4
+        return self == ModelType.IDEOGRAM_4 or self == ModelType.IDEOGRAM_4_6
+
+    def is_ideogram_4_6(self):
+        # 4.6 shares the 4.0 architecture apart from the reference-image path, which training does not use;
+        # only the sampling schedule differs.
+        return self == ModelType.IDEOGRAM_4_6
 
     def supports_negative_prompt(self) -> bool:
         # asymmetric dual-network CFG models drive the negative branch from a frozen unconditional network (or an
@@ -321,6 +327,7 @@ _MODEL_PARTS: dict[ModelType, tuple[str, ...]] = {
     ModelType.Z_IMAGE: ("transformer", "text_encoder", "vae"),
     ModelType.ERNIE: ("transformer", "text_encoder", "vae"),
     ModelType.IDEOGRAM_4: ("transformer", "text_encoder", "unconditional_transformer", "vae"),
+    ModelType.IDEOGRAM_4_6: ("transformer", "text_encoder", "unconditional_transformer", "vae"),
 }
 
 # subset of _MODEL_PARTS the architecture allows a run to train, for both LoRA and fine-tuning -- the parts each setup
@@ -356,6 +363,7 @@ _TRAINABLE_PARTS: dict[ModelType, tuple[str, ...]] = {
     ModelType.Z_IMAGE: ("transformer",),
     ModelType.ERNIE: ("transformer",),
     ModelType.IDEOGRAM_4: ("transformer",),
+    ModelType.IDEOGRAM_4_6: ("transformer",),
 }
 
 

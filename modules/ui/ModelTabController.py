@@ -16,8 +16,9 @@ class ModelTabController:
     def supports_override_transformer(self) -> bool:
         model_type = self.train_config.model_type
         # The transformer override path exists only for these architectures; SD3, PixArt, Sana
-        # and HiDream have a transformer but expose no override field. Ideogram takes the same field
-        # but with its own loader: a single file (bf16 or convrot int8), never GGUF.
+        # and HiDream have a transformer but expose no override field. Ideogram is excluded too:
+        # its loader resolves whatever component each base/override path points at, so a separate
+        # transformer field would only duplicate the base model field.
         return (
             model_type.is_flux()
             or model_type.is_krea2()
@@ -27,7 +28,6 @@ class ModelTabController:
             or model_type.is_qwen()
             or model_type.is_anima()
             or model_type.is_hunyuan_video()
-            or model_type.is_ideogram()
         )
 
     def supports_override_text_encoder(self) -> bool:

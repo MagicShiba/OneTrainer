@@ -82,11 +82,8 @@ class BaseModelTabView:
 
         row = 5
         if "transformer" in parts and controller.supports_override_transformer():
-            supports_gguf = not model_type.is_ideogram()
-            self.components.label(frame, row, 0, "Override Transformer" + (" / GGUF" if supports_gguf else ""),
-                                  tooltip="Can be used to override the transformer in the base model. Safetensors and GGUF files are supported, local and on Huggingface. If a GGUF file is used, the DataType must also be set to GGUF"
-                                          if supports_gguf else
-                                          "Single-file safetensors override for the transformer, local or on Huggingface. For Ideogram the file may be a bf16 release or an int8 convrot one; it is dequantized while loading. GGUF is not supported for this architecture.")
+            self.components.label(frame, row, 0, "Override Transformer / GGUF",
+                                  tooltip="Can be used to override the transformer in the base model. Safetensors and GGUF files are supported, local and on Huggingface. If a GGUF file is used, the DataType must also be set to GGUF")
             self.components.path_entry(frame, row, 1, ui_state, "transformer.model_name",
                                        mode="file", path_modifier=path_util.json_path_modifier)
             row += 1

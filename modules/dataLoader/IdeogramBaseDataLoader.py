@@ -23,6 +23,7 @@ from mgds.pipelineModules.ScaleImage import ScaleImage
 from mgds.pipelineModules.Tokenize import Tokenize
 
 
+@factory.register(BaseDataLoader, ModelType.IDEOGRAM_4_6)
 @factory.register(BaseDataLoader, ModelType.IDEOGRAM_4)
 class IdeogramBaseDataLoader(
     BaseDataLoader,

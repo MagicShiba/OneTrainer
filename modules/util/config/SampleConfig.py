@@ -158,6 +158,14 @@ def _get_model_defaults(model_type) -> dict:
             "diffusion_steps": 25,
             "cfg_scale": 4.0,
         })
+    elif model_type.is_ideogram_4_6():
+        # 4.6 is a distilled model: 12 steps at guidance 1.0, where 4.0 wanted 48 steps at 7.0.
+        defaults.update({
+            "width": 1024,
+            "height": 1024,
+            "diffusion_steps": 12,
+            "cfg_scale": 1.0,
+        })
     elif model_type.is_ideogram():
         # Ideogram 4 recommends 48 flow-matching steps on a logit-normal schedule with
         # guidance held at 7.0 for the main steps (dropping to 3.0 for the final polish steps).

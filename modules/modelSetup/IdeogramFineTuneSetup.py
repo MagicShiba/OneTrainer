@@ -11,6 +11,7 @@ from modules.util.optimizer_util import init_model_parameters
 from modules.util.TrainProgress import TrainProgress
 
 
+@factory.register(BaseModelSetup, ModelType.IDEOGRAM_4_6, TrainingMethod.FINE_TUNE)
 @factory.register(BaseModelSetup, ModelType.IDEOGRAM_4, TrainingMethod.FINE_TUNE)
 class IdeogramFineTuneSetup(
     BaseIdeogramSetup,

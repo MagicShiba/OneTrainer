@@ -91,7 +91,8 @@ class IdeogramModelLoader(
         # the unconditional transformer is frozen and only used for the negative branch of the dual-network CFG at
         # sampling, so it has its own weight dtype independent of the trainable transformer's. It is optional. It uses
         # _load_diffusers_sub_module directly (not _load_transformer) because of its own subfolder and dtype.
-        if include_unconditional_transformer:
+        # Ideogram 4.6 ships none: it is distilled to run at guidance 1.0, so there is no negative branch.
+        if include_unconditional_transformer and not model_type.is_ideogram_4_6():
             model.unconditional_transformer, model.materialize_fn["unconditional_transformer"] = \
                 self._load_diffusers_sub_module(
                     Ideogram4Transformer2DModel,
@@ -103,6 +104,8 @@ class IdeogramModelLoader(
                     stream_from_disk=stream_from_disk,
                 )
         else:
+            if include_unconditional_transformer:
+                print("Ideogram 4.6 has no unconditional transformer, sampling will use plain CFG")
             model.unconditional_transformer = None
 
         model.text_encoder, model.materialize_fn["text_encoder"] = self._load_text_encoder(
@@ -368,8 +371,9 @@ class IdeogramModelLoader(
         else:
             model.noise_scheduler = FlowMatchEulerDiscreteScheduler()
 
-        # unconditional transformer: only a repository ships one; the 4.6 single-file releases do not
-        if model_names.include_unconditional_transformer and base_is_source:
+        # unconditional transformer: only a 4.0 repository ships one; 4.6 is distilled to run at guidance 1.0
+        # and its single-file releases contain no unconditional transformer either
+        if model_names.include_unconditional_transformer and base_is_source and not model_type.is_ideogram_4_6():
             model.unconditional_transformer, model.materialize_fn["unconditional_transformer"] = \
                 self._load_diffusers_sub_module(
                     Ideogram4Transformer2DModel,
@@ -381,7 +385,7 @@ class IdeogramModelLoader(
                     stream_from_disk=stream_from_disk,
                 )
         else:
-            if model_names.include_unconditional_transformer:
+            if model_names.include_unconditional_transformer and not model_type.is_ideogram_4_6():
                 print("no unconditional transformer available from component files, sampling will use plain CFG")
             model.unconditional_transformer = None
 
@@ -413,8 +417,8 @@ class IdeogramModelLoader(
             quantization: QuantizationConfig,
     ):
         raise NotImplementedError(
-            "Loading single-file safetensors for Ideogram is not supported. "
-            "Set the model under 'Override Transformer' instead."
+            "Loading a single-file safetensors model for Ideogram is not supported. "
+            "Set the .safetensors file under 'Base Model' instead."
         )
 
     def load(
@@ -486,6 +490,7 @@ class IdeogramLoRALoader(
 IdeogramLoRAModelLoader = make_lora_model_loader(
     model_spec_map={
         ModelType.IDEOGRAM_4: "resources/sd_model_spec/ideogram_4-lora.json",
+        ModelType.IDEOGRAM_4_6: "resources/sd_model_spec/ideogram_4_6-lora.json",
     },
     model_class=IdeogramModel,
     model_loader_class=IdeogramModelLoader,
@@ -496,6 +501,7 @@ IdeogramLoRAModelLoader = make_lora_model_loader(
 IdeogramFineTuneModelLoader = make_fine_tune_model_loader(
     model_spec_map={
         ModelType.IDEOGRAM_4: "resources/sd_model_spec/ideogram_4.json",
+        ModelType.IDEOGRAM_4_6: "resources/sd_model_spec/ideogram_4_6.json",
     },
     model_class=IdeogramModel,
     model_loader_class=IdeogramModelLoader,

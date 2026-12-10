@@ -44,6 +44,7 @@ class TopBarController:
             ("Z-Image", ModelType.Z_IMAGE),
             ("Ernie Image", ModelType.ERNIE),
             ("Ideogram 4", ModelType.IDEOGRAM_4),
+            ("Ideogram 4.6", ModelType.IDEOGRAM_4_6),
         ]
 
     def get_training_methods(self, model_type: ModelType) -> list[tuple[str, TrainingMethod]]:

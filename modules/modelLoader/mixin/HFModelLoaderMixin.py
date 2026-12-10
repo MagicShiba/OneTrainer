@@ -10,6 +10,7 @@ from itertools import chain, repeat
 from modules.module.quantized.mixin.QuantizedModuleMixin import QuantizedModuleMixin
 from modules.util.config.TrainConfig import QuantizationConfig
 from modules.util.enum.DataType import DataType
+from modules.util.huggingface_util import split_hub_path
 from modules.util.ModelWeightDtypes import ModelWeightDtypes
 from modules.util.quantization_util import (
     is_quantized_module,
@@ -336,7 +337,9 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
     @staticmethod
     def __normalize_hf_repo_id(repo_id: str) -> str:
         if not repo_id.startswith(("http://", "https://")):
-            return repo_id
+            # 'org/repo/file.safetensors' names a file; access is checked on the repository
+            hub = split_hub_path(repo_id)
+            return hub[0] if hub is not None else repo_id
 
         try:
             uri = parse_hf_uri(repo_id)

@@ -223,22 +223,31 @@ class IdeogramSampler(BaseModelSampler):
             on_sample: Callable[[ModelSamplerOutput], None] = lambda _: None,
             on_update_progress: Callable[[int, int], None] = lambda _, __: None,
     ):
-        sampler_output = self.__sample_base(
-            prompt=sample_config.prompt,
-            negative_prompt=sample_config.negative_prompt,
-            height=self.quantize_resolution(sample_config.height, 64),
-            width=self.quantize_resolution(sample_config.width, 64),
-            seed=sample_config.seed,
-            random_seed=sample_config.random_seed,
-            diffusion_steps=sample_config.diffusion_steps,
-            cfg_scale=sample_config.cfg_scale,
-            override_shift=sample_config.override_shift,
-            on_update_progress=on_update_progress,
-        )
+        # the training adapter is a crutch for training the distilled checkpoint; the LoRA being sampled has to
+        # run on the plain base, so turn it off for the whole denoising loop and put it back afterwards
+        adapter = self.model.training_adapter
+        if adapter is not None:
+            adapter.set_enabled(False)
+        try:
+            sampler_output = self.__sample_base(
+                prompt=sample_config.prompt,
+                negative_prompt=sample_config.negative_prompt,
+                height=self.quantize_resolution(sample_config.height, 64),
+                width=self.quantize_resolution(sample_config.width, 64),
+                seed=sample_config.seed,
+                random_seed=sample_config.random_seed,
+                diffusion_steps=sample_config.diffusion_steps,
+                cfg_scale=sample_config.cfg_scale,
+                override_shift=sample_config.override_shift,
+                on_update_progress=on_update_progress,
+            )
 
-        self.save_sampler_output(
-            sampler_output, destination,
-            image_format, video_format, audio_format,
-        )
+            self.save_sampler_output(
+                sampler_output, destination,
+                image_format, video_format, audio_format,
+            )
+        finally:
+            if adapter is not None:
+                adapter.set_enabled(True)
 
         on_sample(sampler_output)

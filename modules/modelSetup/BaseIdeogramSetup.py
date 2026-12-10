@@ -53,6 +53,13 @@ class BaseIdeogramSetup(
         if model.unconditional_transformer is not None:
             self._set_attention_backend(model.unconditional_transformer, config.attention_mechanism, mask=False)
 
+        # The training adapter wraps single layers from outside the module tree, so neither the device
+        # placement nor the dtype conversion of the model ever reaches it. Home it here, once, in the
+        # dtype the blocks run in: a conversion inside the block forward would be a side effect, and the
+        # block is compiled together with its checkpoint (fullgraph=True), which forbids that.
+        if model.training_adapter is not None:
+            model.training_adapter.to(self.train_device, model.train_dtype.torch_dtype())
+
     def predict(
             self,
             model: IdeogramModel,

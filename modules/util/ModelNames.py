@@ -23,6 +23,7 @@ class ModelNames:
             decoder_model: str = "",
             text_encoder_4: str = "",
             vae_model: str = "",
+            training_adapter_model: str = "",
             lora: str = "",
             embedding: EmbeddingName | None = None,
             additional_embeddings: list[EmbeddingName] | None = None,
@@ -41,6 +42,7 @@ class ModelNames:
         self.decoder_model = decoder_model
         self.text_encoder_4 = text_encoder_4
         self.vae_model = vae_model
+        self.training_adapter_model = training_adapter_model
         self.lora = lora
         self.embedding = embedding
         self.additional_embeddings = [] if additional_embeddings is None else additional_embeddings

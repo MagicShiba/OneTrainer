@@ -517,6 +517,7 @@ class TrainConfig(BaseConfig):
 
     # model settings
     base_model_name: str
+    training_adapter_model: str
     output_dtype: DataType
     output_model_format: ModelFormat
     run_name: str
@@ -1101,6 +1102,7 @@ class TrainConfig(BaseConfig):
             decoder_model=self.decoder.model_name,
             text_encoder_4=self.text_encoder_4.model_name,
             vae_model=self.vae.model_name,
+            training_adapter_model=self.training_adapter_model,
             lora=self.lora_model_name,
             embedding=EmbeddingName(self.embedding.uuid, self.embedding.model_name) \
                 if self.training_method == TrainingMethod.EMBEDDING else None,
@@ -1274,6 +1276,7 @@ class TrainConfig(BaseConfig):
 
         # model settings
         data.append(("base_model_name", "stable-diffusion-v1-5/stable-diffusion-v1-5", str, False))
+        data.append(("training_adapter_model", "", str, False))
         data.append(("output_dtype", DataType.FLOAT_32, DataType, False))
         data.append(("output_model_format", ModelFormat.SAFETENSORS, ModelFormat, False))
         data.append(("run_name", "", str, False))

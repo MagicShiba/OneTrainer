@@ -6,6 +6,13 @@ from modules.modelLoader.GenericFineTuneModelLoader import make_fine_tune_model_
 from modules.modelLoader.GenericLoRAModelLoader import make_lora_model_loader
 from modules.modelLoader.mixin.HFModelLoaderMixin import HFModelLoaderMixin
 from modules.modelLoader.mixin.LoRALoaderMixin import LoRALoaderMixin
+from modules.module.TrainingAdapter import (
+    ADAPTER_DISABLED_VALUES,
+    DEFAULT_IDEOGRAM_4_6_TRAINING_ADAPTER_FILE,
+    DEFAULT_IDEOGRAM_4_6_TRAINING_ADAPTER_REPO,
+    TrainingAdapter,
+)
+from modules.util import huggingface_util
 from modules.util.config.TrainConfig import QuantizationConfig
 from modules.util.convrot_quant_util import dequantize_file
 from modules.util.enum.DataType import DataType
@@ -150,12 +157,12 @@ class IdeogramModelLoader(
     def _resolve_single_file(name: str) -> str:
         if os.path.isfile(name):
             return name
-        parts = name.split("/")
-        if len(parts) < 3:
+        hub = huggingface_util.split_hub_path(name)
+        if hub is None or not hub[1]:
             raise ValueError(
                 f"'{name}' is neither a local file nor an 'org/repo/file.safetensors' reference"
             )
-        return hf_hub_download(repo_id="/".join(parts[:2]), filename="/".join(parts[2:]))
+        return hf_hub_download(repo_id=hub[0], filename=hub[1])
 
     @staticmethod
     def _uses_component_files(model_names: ModelNames) -> bool:
@@ -438,39 +445,103 @@ class IdeogramModelLoader(
             self.__load_component_files(
                 model, model_type, weight_dtypes, model_names, quantization, stream_from_disk,
             )
+        else:
+            stacktraces = []
+
+            for load_attempt in (
+                lambda: self.__load_internal(
+                    model, model_type, weight_dtypes, model_names.base_model, model_names.vae_model,
+                    model_names.include_unconditional_transformer, quantization, stream_from_disk,
+                ),
+                lambda: self.__load_diffusers(
+                    model, model_type, weight_dtypes, model_names.base_model, model_names.vae_model,
+                    model_names.include_unconditional_transformer, quantization, stream_from_disk,
+                ),
+                lambda: self.__load_safetensors(
+                    model, model_type, weight_dtypes, model_names.base_model, quantization,
+                ),
+            ):
+                try:
+                    load_attempt()
+                    break
+                except Exception:
+                    stacktraces.append(traceback.format_exc())
+            else:
+                for stacktrace in stacktraces:
+                    print(stacktrace)
+                raise Exception("could not load model: " + model_names.base_model)
+
+        self.__load_training_adapter(model, model_type, model_names.training_adapter_model)
+
+    def __load_training_adapter(self, model: IdeogramModel, model_type: ModelType, adapter_path: str):
+        adapter_path = (adapter_path or "").strip()
+
+        if adapter_path.lower() in ADAPTER_DISABLED_VALUES:
+            print("Training adapter disabled, training on the distilled checkpoint alone")
             return
 
-        stacktraces = []
+        is_default = not adapter_path
+        if is_default:
+            if not model_type.is_ideogram_4_6():
+                return
+            # 4.6 is a 12-step distill: training on it without the adapter undershoots badly, so the
+            # adapter is treated as part of the model and fetched by default instead of being left to
+            # the user. It is a few MB, and it is only ever a runtime wrapper, never trained or saved.
+            print("No training adapter set, using the default Ideogram 4.6 training adapter")
+            adapter_path = DEFAULT_IDEOGRAM_4_6_TRAINING_ADAPTER_REPO
 
         try:
-            self.__load_internal(
-                model, model_type, weight_dtypes, model_names.base_model, model_names.vae_model,
-                model_names.include_unconditional_transformer, quantization, stream_from_disk,
+            path = self._resolve_training_adapter(adapter_path)
+        except ValueError:
+            if not is_default:
+                raise
+            # an explicit reference is the user's call and must fail loudly; the default one is a
+            # convenience, so a failed download (offline, no token for a gated mirror) only warns
+            print(
+                "WARNING: could not download the default training adapter, continuing without it. "
+                "4.6 trains noticeably worse on the distilled checkpoint alone; set 'Training Adapter' "
+                "to a local .safetensors file, or to 'none' to silence this."
             )
             return
-        except Exception:
-            stacktraces.append(traceback.format_exc())
 
+        print(f"Loading training adapter from {path}")
+        state_dict = read_safetensors_file(path)
+        model.training_adapter = TrainingAdapter(model.transformer, state_dict)
+        print(
+            f"  - {len(model.training_adapter)} layers adapted, active while training and off while sampling"
+        )
+
+    @staticmethod
+    def _resolve_training_adapter(name: str) -> str:
+        """A local .safetensors file, or a Hub reference.
+
+        ``org/repo`` names the repository and pulls its default adapter file; ``org/repo/file.safetensors``
+        and the matching https URL pull that file. A local path is always used as given.
+        """
+        if os.path.isfile(name):
+            return name
+
+        hub = huggingface_util.split_hub_path(name)
+        if hub is None:
+            raise ValueError(
+                f"The training adapter '{name}' is neither an existing .safetensors file nor a Hub "
+                "reference ('org/repo' or 'org/repo/file.safetensors')."
+            )
+
+        repo_id, filename = hub
+        filename = filename or DEFAULT_IDEOGRAM_4_6_TRAINING_ADAPTER_FILE
+        if not filename.lower().endswith(".safetensors"):
+            raise ValueError(f"The training adapter must be a .safetensors file, not '{filename}'.")
+
+        print(f"Downloading training adapter {repo_id}/{filename} if it is not cached")
         try:
-            self.__load_diffusers(
-                model, model_type, weight_dtypes, model_names.base_model, model_names.vae_model,
-                model_names.include_unconditional_transformer, quantization, stream_from_disk,
-            )
-            return
-        except Exception:
-            stacktraces.append(traceback.format_exc())
-
-        try:
-            self.__load_safetensors(
-                model, model_type, weight_dtypes, model_names.base_model, quantization,
-            )
-            return
-        except Exception:
-            stacktraces.append(traceback.format_exc())
-
-        for stacktrace in stacktraces:
-            print(stacktrace)
-        raise Exception("could not load model: " + model_names.base_model)
+            return hf_hub_download(repo_id=repo_id, filename=filename)
+        except Exception as e:
+            raise ValueError(
+                f"Could not get the training adapter '{repo_id}/{filename}': {e}\n"
+                "Point 'Training Adapter' at a local .safetensors file, or set it to 'none' to train "
+                "without the adapter (4.6 then trains on the distilled checkpoint alone)."
+            ) from e
 
 
 class IdeogramLoRALoader(

@@ -1,3 +1,4 @@
+from modules.module.TrainingAdapter import DEFAULT_IDEOGRAM_4_6_TRAINING_ADAPTER_REPO
 from modules.ui.ModelTabController import ModelTabController
 from modules.util import path_util
 from modules.util.enum.ConfigPart import ConfigPart
@@ -103,6 +104,18 @@ class BaseModelTabView:
                                           "Directory or Hugging Face repository of a VAE model in diffusers format. Can be used to override the VAE included in the base model. Using a safetensor VAE file will cause an error that the model cannot be loaded.")
             self.components.path_entry(frame, row, 1, ui_state, "vae.model_name",
                                        mode="file", path_modifier=path_util.json_path_modifier)
+            row += 1
+
+        if model_type.is_ideogram_4_6():
+            self.components.label(frame, row, 0, "Training Adapter",
+                                  tooltip="Frozen adapter that stays on the transformer while training and is switched off while sampling, because 4.6 is a 12-step distill. "
+                                          "Leave empty to download the default adapter from Huggingface (a few MB, fetched silently). "
+                                          "A local .safetensors file is loaded from that path instead; "
+                                          "'org/repo' downloads the repo's default file and 'org/repo/file.safetensors' downloads that file. "
+                                          "Set it to 'none' to train without an adapter.")
+            self.components.path_entry(frame, row, 1, ui_state, "training_adapter_model",
+                                       mode="file", path_modifier=path_util.json_path_modifier,
+                                       placeholder=DEFAULT_IDEOGRAM_4_6_TRAINING_ADAPTER_REPO)
             row += 1
 
         for part, label, tooltip, available in (

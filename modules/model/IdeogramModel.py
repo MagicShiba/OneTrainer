@@ -6,6 +6,7 @@ PROMPT_MAX_LENGTH = 2048
 
 from modules.model.BaseModel import BaseModel
 from modules.module.LoRAModule import LoRAModuleWrapper
+from modules.module.TrainingAdapter import TrainingAdapter
 from modules.util.enum.ModelType import ModelType
 
 import torch
@@ -39,6 +40,9 @@ class IdeogramModel(BaseModel):
     transformer_lora: LoRAModuleWrapper | None
     lora_state_dict: dict | None
 
+    # frozen adapter that keeps the distilled 4.6 checkpoint trainable; off while sampling
+    training_adapter: TrainingAdapter | None
+
     def __init__(
             self,
             model_type: ModelType,
@@ -59,6 +63,7 @@ class IdeogramModel(BaseModel):
 
         self.transformer_lora = None
         self.lora_state_dict = None
+        self.training_adapter = None
 
     def fusion_groups(self) -> list | None:
         # Ideogram4 fuses q/k/v into one qkv Linear per block; everything else in the transformer -- including

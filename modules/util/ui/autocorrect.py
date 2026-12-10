@@ -7,6 +7,10 @@ from modules.util.enum.PathIOType import PathIOType
 
 _ENDS_WITH_EXT_RE = re.compile(r"\.[A-Za-z0-9]+$")
 _HUGGINGFACE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# a single file inside a repository: org/repo/file.ext, optionally in subfolders
+_HUGGINGFACE_FILE_RE = re.compile(
+    r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]+$"
+)
 
 
 _IS_WINDOWS = sys.platform == "win32"
@@ -31,11 +35,14 @@ def is_huggingface_repo_or_file(value: str) -> bool:
         if parsed.netloc not in {"huggingface.co", "huggingface.com"}:
             return False
         parts = parsed.path.strip("/").split("/")
+        if len(parts) < 2:
+            return False
         if len(parts) >= 5 and parts[2] in {"resolve", "blob"}:
             return bool(_ENDS_WITH_EXT_RE.search(parts[-1]))
-        return False
+        # a bare repository URL ("/org/repo", "/org/repo/tree/main") names the repository itself
+        return bool(_HUGGINGFACE_REPO_RE.match("/".join(parts[:2])))
 
-    if len(trimmed) > 96:
+    if len(trimmed) > 128:
         return False
     if " " in trimmed or "\t" in trimmed:
         return False
@@ -45,10 +52,11 @@ def is_huggingface_repo_or_file(value: str) -> bool:
         return False
     if len(trimmed) >= 2 and trimmed[1] == ":" and trimmed[0].isalpha():
         return False
-    if trimmed.count("/") != 1:
-        return False
 
-    return bool(_HUGGINGFACE_REPO_RE.match(trimmed))
+    # "org/repo" names a repository; "org/repo/file.safetensors" names one file inside it
+    if trimmed.count("/") == 1:
+        return bool(_HUGGINGFACE_REPO_RE.match(trimmed))
+    return bool(_HUGGINGFACE_FILE_RE.match(trimmed))
 
 
 def autocorrect_string(value: str) -> str:

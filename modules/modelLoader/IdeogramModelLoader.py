@@ -61,9 +61,12 @@ def _checkpoint_tensor_hook(dequant_spec, rows: tuple[int, int] | None):
     def hook(value: torch.Tensor, handle) -> torch.Tensor:
         if dequant_spec is not None:
             scale_key, config = dequant_spec
-            value = dequantize_entry(value, handle.get_tensor(scale_key), config, torch.float32)
-        if rows is not None:
-            value = value[rows[0]:rows[1]]
+            scale = handle.get_tensor(scale_key)
+            # The streaming reader already sliced the codes before this hook. Match its rows in the
+            # per-output-row scale as well, but leave a per-tensor scalar scale unchanged.
+            if rows is not None and scale.numel() != 1:
+                scale = scale.reshape(-1)[rows[0]:rows[1]]
+            value = dequantize_entry(value, scale, config, torch.float32)
         return value
 
     return hook
@@ -279,23 +282,22 @@ class IdeogramModelLoader(
             source_key_map=key_map,
             quantization=quantization,
             tensor_hooks=self.__tensor_hooks(path, key_map, row_ranges),
+            tensor_slices=row_ranges,
         )
 
     @staticmethod
     def __tensor_hooks(path: str, key_map: dict[str, str], row_ranges: dict[str, tuple[int, int]]):
         """Per-key rebuilds the streaming reader applies after it reads the raw tensor.
 
-        Two cases, both invisible to the generic stream: an int8 convrot module has to be dequantized (its scale is
-        read alongside), and a fused qkv has to be sliced into the three attention projections.
+        Quantized weights need their scale read alongside and dequantization applied. For fused qkv the
+        generic reader pre-slices the codes; only the matching scale rows still need slicing here.
         """
         quantized = read_quantization_map(path)
         hooks = {}
         for target, source in key_map.items():
             spec = quantized.get(source)
-            rows = row_ranges.get(target)
-            if spec is None and rows is None:
-                continue
-            hooks[target] = _checkpoint_tensor_hook(spec, rows)
+            if spec is not None:
+                hooks[target] = _checkpoint_tensor_hook(spec, row_ranges.get(target))
         return hooks
 
     def __load_text_encoder_file(
@@ -305,7 +307,10 @@ class IdeogramModelLoader(
             train_dtype: DataType,
     ) -> Qwen3VLModel:
         state_dict = self.__read_component(path, "text encoder")
-        state_dict = text_encoder_state_dict_to_transformers(state_dict)
+        state_dict = {
+            key: value for key, value in text_encoder_state_dict_to_transformers(state_dict).items()
+            if not key.startswith("visual.")
+        }
 
         config = Qwen3VLConfig.from_pretrained(
             QWEN3_VL_TEXT_ENCODER_REPO,
@@ -313,8 +318,10 @@ class IdeogramModelLoader(
         )
         with accelerate.init_empty_weights():
             text_encoder = Qwen3VLModel(config)
-        # the vision tower is unused for text-to-image, and a repack may leave it out
-        self.__assign_state_dict(text_encoder, state_dict, "text encoder", ignore_missing_prefixes=("visual.",))
+        # Text-only repacks need no vision tower. Remove it rather than leaving uninitialized meta weights
+        # that would fail on a later .to(device), and keep missing language weights subject to strict checks.
+        text_encoder.visual = None
+        self.__assign_state_dict(text_encoder, state_dict, "text encoder")
         # the checkpoint tensors now live in the module; dropping the dict lets a quantizing pass below free them
         del state_dict
 
@@ -330,7 +337,10 @@ class IdeogramModelLoader(
         print(f"Streaming text encoder from {path}")
 
         shapes = read_checkpoint_shapes(path)
-        key_map = text_encoder_key_plan(shapes.keys())
+        key_map = {
+            target: source for target, source in text_encoder_key_plan(shapes.keys()).items()
+            if not target.startswith("visual.")
+        }
 
         config = Qwen3VLConfig.from_pretrained(
             QWEN3_VL_TEXT_ENCODER_REPO,
@@ -338,14 +348,14 @@ class IdeogramModelLoader(
         )
         with accelerate.init_empty_weights():
             text_encoder = Qwen3VLModel(config)
+        text_encoder.visual = None
         self._prepare_streamed_skeleton(text_encoder, dtype, [])
 
-        # the vision tower is unused for text-to-image, and a repack may leave it out
+        # All remaining text weights must be present; there is no meta vision tower to exempt.
         return self._finish_sub_module_load(
             text_encoder, dtype, train_dtype, [], dict.fromkeys(key_map, path),
             source_key_map=key_map,
             tensor_hooks=self.__tensor_hooks(path, key_map, {}),
-            allow_meta_prefixes=("visual.",),
         )
 
     def __load_vae_file(
@@ -510,11 +520,12 @@ class IdeogramModelLoader(
                 weight_dtypes.train_dtype,
             )
         elif vae_source:
-            model.vae = self._load_diffusers_sub_module(
+            model.vae = self._load_vae(
                 AutoencoderKLFlux2,
                 weight_dtypes.vae,
                 weight_dtypes.train_dtype,
-                vae_source,
+                base_model_name,
+                model_names.vae_model,
             )
         else:
             raise ValueError("no VAE source: set a VAE file, or a base model that contains one")

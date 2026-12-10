@@ -372,5 +372,58 @@ class SnapshotAndPipelineTests(unittest.TestCase):
             handle.remove()
 
 
+class CaptionDropoutTests(unittest.TestCase):
+    def test_empty_features_prepared_once_even_on_disk_cache_hit(self):
+        from modules.util.enum.ModelType import ModelType
+
+        model, config = fixtures()
+        model.text_projection_cache = create_projection_snapshot(model)
+        model.text_projection_cache_checked = True
+        model.empty_text_features = None
+        model.empty_projected_text_features = None
+        model.encode_text = Mock(return_value=(torch.randn(1, 3, 12), torch.tensor([3])))
+        config.model_type = ModelType.IDEOGRAM_4_6
+        config.text_encoder = SimpleNamespace(dropout_probability=0.1)
+        setup = SimpleNamespace(prepare_text_caching=Mock(), train_device=torch.device('cpu'))
+        with patch('modules.dataLoader.IdeogramBaseDataLoader.DataLoaderText2ImageMixin._create_dataset'):
+            for _ in range(2):
+                IdeogramBaseDataLoader._create_dataset(None, config, model, setup, None)
+        setup.prepare_text_caching.assert_called_once()
+        model.encode_text.assert_called_once()
+        torch.testing.assert_close(model.empty_text_features, model.encode_text.return_value[0][0])
+        torch.testing.assert_close(model.empty_projected_text_features, model.text_projection_cache(model.empty_text_features))
+
+    def test_raw_and_projected_dropout_use_real_empty_features(self):
+        from random import Random
+
+        from modules.util.enum.ModelType import ModelType
+
+        for projected in [False, True]:
+            with self.subTest(projected=projected):
+                empty = torch.randn(3, 16 if projected else 12)
+                model = SimpleNamespace(
+                    model_type=ModelType.IDEOGRAM_4_6,
+                    text_projection_cache=object() if projected else None,
+                    empty_text_features=empty if not projected else None,
+                    empty_projected_text_features=empty if projected else None,
+                )
+                raw = torch.randn(2, 2, empty.shape[-1])
+                mask = torch.ones(2, 2, dtype=torch.long)
+                result, lengths = IdeogramModel.encode_text(
+                    model, torch.device('cpu'), rand=Random(1),
+                    tokens_mask=mask, text_encoder_output=raw,
+                    text_encoder_dropout_probability=1.0,
+                )
+                torch.testing.assert_close(result, empty.unsqueeze(0).expand(2, -1, -1))
+                self.assertEqual(lengths.tolist(), [3, 3])
+                self.assertEqual(mask.shape, (2, 2))
+                untouched, lengths = IdeogramModel.encode_text(
+                    model, torch.device('cpu'), rand=Random(1),
+                    tokens_mask=mask, text_encoder_output=raw,
+                    text_encoder_dropout_probability=0.0,
+                )
+                torch.testing.assert_close(untouched, raw)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -4,7 +4,7 @@ from modules.modelSetup.BaseModelSetup import BaseModelSetup
 from modules.module.LoRAModule import LoRAModuleWrapper
 from modules.util import factory
 from modules.util.config.TrainConfig import TrainConfig
-from modules.util.enum.ModelType import ModelType
+from modules.util.enum.ModelType import ModelType, PeftType
 from modules.util.enum.TrainingMethod import TrainingMethod
 from modules.util.NamedParameterGroup import NamedParameterGroupCollection
 from modules.util.optimizer_util import init_model_parameters
@@ -42,6 +42,15 @@ class IdeogramLoRASetup(
             model: IdeogramModel,
             config: TrainConfig,
     ):
+        if model.training_adapter is not None and (
+            (config.peft_type == PeftType.LORA and config.lora_decompose)
+            or (config.peft_type == PeftType.LOKR and config.lokr_weight_decompose)
+        ):
+            raise ValueError(
+                "TrainingAdapter is incompatible with DoRA and LoKr weight-decompose. "
+                "Disable the training adapter or use ordinary LoRA (disable weight decomposition)."
+            )
+
         model.transformer_lora = LoRAModuleWrapper(
             model.transformer, "transformer", config, config.layer_filter.split(","),
             fusion_spec=model.fusion_groups(), fuse=config.output_model_format.needs_qkv_fusion(),

@@ -65,8 +65,8 @@ class IdeogramSampler(BaseModelSampler):
 
             # Ideogram uses asymmetric (dual-network) CFG: the negative branch is normally the unconditional_transformer
             # run on the image tokens with zeroed text features, NOT a negative-prompt encode. negative_prompt is
-            # unused. If the unconditional transformer was not loaded, fall back to encoding an empty ("") prompt and
-            # running it through the conditional transformer instead, like standard CFG.
+            # unused for 4.0. Without its unconditional transformer, 4.0 falls back to an empty prompt.
+            # 4.6 uses standard CFG with the user's negative prompt through the conditional transformer.
             use_cfg = cfg_scale > 1.0
             use_unconditional_transformer = use_cfg and self.model.unconditional_transformer is not None
             use_empty_prompt_negative = use_cfg and self.model.unconditional_transformer is None
@@ -104,7 +104,7 @@ class IdeogramSampler(BaseModelSampler):
             if use_empty_prompt_negative:
                 neg_text_features, neg_text_lengths = self.model.encode_text(
                     train_device=self.train_device,
-                    text="",
+                    text=negative_prompt if self.model_type.is_ideogram_4_6() else "",
                 )
                 (
                     max_neg_text_tokens, neg_position_ids, neg_segment_ids, neg_indicator, neg_llm_features,

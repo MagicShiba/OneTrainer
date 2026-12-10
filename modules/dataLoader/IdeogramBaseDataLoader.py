@@ -1,6 +1,7 @@
 import os
 
 from modules.dataLoader.BaseDataLoader import BaseDataLoader
+from modules.dataLoader.EncodeIdeogramText import EncodeIdeogramText
 from modules.dataLoader.mixin.DataLoaderText2ImageMixin import DataLoaderText2ImageMixin
 from modules.dataLoader.ProjectIdeogramText import ProjectIdeogramText
 from modules.model.IdeogramModel import PROMPT_MAX_LENGTH, IdeogramModel
@@ -18,7 +19,7 @@ from modules.util.TrainProgress import TrainProgress
 
 from mgds.pipelineModules.DecodeTokens import DecodeTokens
 from mgds.pipelineModules.DecodeVAE import DecodeVAE
-from mgds.pipelineModules.EncodeIdeogramText import EncodeIdeogramText
+from mgds.pipelineModules.EncodeIdeogramText import EncodeIdeogramText as MgdsEncodeIdeogramText
 from mgds.pipelineModules.EncodeVAE import EncodeVAE
 from mgds.pipelineModules.PadMaskedTokens import PadMaskedTokens
 from mgds.pipelineModules.PruneMaskedTokens import PruneMaskedTokens
@@ -28,6 +29,8 @@ from mgds.pipelineModules.SaveImage import SaveImage
 from mgds.pipelineModules.SaveText import SaveText
 from mgds.pipelineModules.ScaleImage import ScaleImage
 from mgds.pipelineModules.Tokenize import Tokenize
+
+import torch
 
 
 @factory.register(BaseDataLoader, ModelType.IDEOGRAM_4_6)
@@ -51,7 +54,10 @@ class IdeogramBaseDataLoader(
             apply_chat_template=lambda prompt: [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
             apply_chat_template_kwargs={'add_generation_prompt': True},
         )
-        encode_prompt = EncodeIdeogramText(
+        # Only cached samples can have variable sequence lengths: the uncached
+        # path needs fixed shapes for the default batch collator.
+        encoder_class = EncodeIdeogramText if config.latent_caching else MgdsEncodeIdeogramText
+        encode_prompt = encoder_class(
             tokens_name='tokens', tokens_attention_mask_in_name='tokens_mask',
             hidden_state_out_name='text_encoder_hidden_state', tokens_attention_mask_out_name='tokens_mask',
             text_encoder=model.text_encoder, autocast_contexts=[model.autocast_context], dtype=model.train_dtype.torch_dtype(),
@@ -177,6 +183,21 @@ class IdeogramBaseDataLoader(
             else:
                 print(f'Ideogram text cache: raw encoder features ({reason})')
             model.text_projection_cache_checked = True
+        if config.model_type.is_ideogram_4_6() and config.text_encoder.dropout_probability > 0 and model.empty_text_features is None:
+            # Cache hits skip prepare_text_caching, but dropout still needs the
+            # actual empty chat prompt, not zero features or a truncated caption.
+            model_setup.prepare_text_caching(model, config)
+            with torch.no_grad(), model.autocast_context:
+                features, _ = model.encode_text(model_setup.train_device, text='')
+                model.empty_text_features = features[0].detach().cpu()
+                if model.text_projection_cache is not None:
+                    hidden = features[0].to(dtype=model.train_dtype.torch_dtype())
+                    n = hidden.shape[0]
+                    if n <= 16:
+                        hidden = torch.nn.functional.pad(hidden, (0, 0, 0, 17 - n))
+                    model.empty_projected_text_features = model.text_projection_cache(hidden)[:n].detach().cpu()
+            if model.text_projection_cache is not None:
+                model.text_projection_cache.to(device='cpu')
         return DataLoaderText2ImageMixin._create_dataset(self,
             config, model, model_setup, train_progress, is_validation,
             aspect_bucketing_quantization=64,

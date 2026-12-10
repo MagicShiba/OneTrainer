@@ -67,6 +67,8 @@ class IdeogramModel(BaseModel):
         self.training_adapter = None
         self.text_projection_cache_checked = False
         self.text_projection_cache = None
+        self.empty_text_features = None
+        self.empty_projected_text_features = None
 
     def fusion_groups(self) -> list | None:
         # Ideogram4 fuses q/k/v into one qkv Linear per block; everything else in the transformer -- including
@@ -154,10 +156,26 @@ class IdeogramModel(BaseModel):
                 text_encoder_output = torch.stack(selected, dim=0).permute(1, 2, 3, 0).reshape(tokens.shape[0], tokens.shape[1], -1)
 
         if text_encoder_dropout_probability is not None and text_encoder_dropout_probability > 0.0:
-            raise NotImplementedError(
-                "Ideogram 4 uses a separate unconditional transformer with zero text features; "
-                "empty-prompt caption dropout is not equivalent. Set caption dropout to zero."
-            )
+            if not self.model_type.is_ideogram_4_6():
+                raise NotImplementedError(
+                    "Ideogram 4 uses a separate unconditional transformer with zero text features; "
+                    "empty-prompt caption dropout is not equivalent. Set caption dropout to zero."
+                )
+            # Empty-prompt features are prepared while Qwen is resident, even on
+            # a disk-cache hit. Never materialize the encoder during prediction.
+            empty = self.empty_projected_text_features if self.text_projection_cache is not None else self.empty_text_features
+            selected = [rand.random() < text_encoder_dropout_probability for _ in range(text_encoder_output.shape[0])]
+            if any(selected):
+                empty = empty.to(text_encoder_output)
+                length = max(text_encoder_output.shape[1], empty.shape[0])
+                text_encoder_output = torch.nn.functional.pad(text_encoder_output, (0, 0, 0, length - text_encoder_output.shape[1])).clone()
+                tokens_mask = torch.nn.functional.pad(tokens_mask, (0, length - tokens_mask.shape[1])).clone()
+                for b, drop in enumerate(selected):
+                    if drop:
+                        text_encoder_output[b].zero_()
+                        text_encoder_output[b, :empty.shape[0]] = empty
+                        tokens_mask[b].zero_()
+                        tokens_mask[b, :empty.shape[0]] = 1
 
         # Run unconditionally in both the fresh and cached paths: zero out padding positions.
         text_encoder_output = text_encoder_output * tokens_mask.to(text_encoder_output.dtype).unsqueeze(-1)

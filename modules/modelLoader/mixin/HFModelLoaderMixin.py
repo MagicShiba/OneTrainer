@@ -61,6 +61,7 @@ def __stream_reader(
         stop: threading.Event,
         open_lock,
         tensor_hooks: dict[str, Callable[[torch.Tensor, object], torch.Tensor]] | None = None,
+        tensor_slices: dict[str, tuple[int, int]] | None = None,
 ):
     # Each reader owns at most one shard handle. Explicit closure also releases storage when an exception's
     # traceback keeps this frame alive. The queue bounds tensor count, including neither blocked producers nor casts.
@@ -84,7 +85,13 @@ def __stream_reader(
                     current_path = path
                 read_key = source_key_map.get(item[0], item[0]) if source_key_map else item[0]
                 # mmap needs a clone to detach from the shard; pread already returns independently owned storage.
-                value = handle.get_tensor(read_key) if backend == "pread" else handle.get_tensor(read_key).clone()
+                rows = tensor_slices.get(item[0]) if tensor_slices else None
+                if rows is not None:
+                    value = handle.get_slice(read_key)[rows[0]:rows[1]]
+                    if backend != "pread":
+                        value = value.clone()
+                else:
+                    value = handle.get_tensor(read_key) if backend == "pread" else handle.get_tensor(read_key).clone()
                 # a hook rebuilds a tensor the file does not store 1:1 (dequantized int8, a slice of a fused
                 # projection); it runs on the reader thread so the work overlaps the main thread's transfer
                 hook = tensor_hooks.get(item[0]) if tensor_hooks else None
@@ -174,6 +181,7 @@ def stream_module_from_checkpoint(
         dest_pool=None,
         fallback_dtype: DataType = DataType.BFLOAT_16,
         tensor_hooks: dict[str, Callable[[torch.Tensor, object], torch.Tensor]] | None = None,
+        tensor_slices: dict[str, tuple[int, int]] | None = None,
         allow_meta_prefixes: tuple[str, ...] = (),
 ):
     from modules.module.quantized.LinearA8 import LinearA8
@@ -251,7 +259,7 @@ def stream_module_from_checkpoint(
     threads = [
         threading.Thread(
             target=__stream_reader,
-            args=(tid, nthreads, work, key_to_file, source_key_map, out_queue, done, stop, open_lock, tensor_hooks),
+            args=(tid, nthreads, work, key_to_file, source_key_map, out_queue, done, stop, open_lock, tensor_hooks, tensor_slices),
             name=f"stream-reader-{tid}", daemon=True,
         )
         for tid in range(nthreads)
@@ -798,6 +806,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             *,
             quantization: QuantizationConfig | None = None,
             tensor_hooks: dict[str, Callable[[torch.Tensor, object], torch.Tensor]] | None = None,
+            tensor_slices: dict[str, tuple[int, int]] | None = None,
             allow_meta_prefixes: tuple[str, ...] = (),
     ):
         tied_weights_keys = getattr(sub_module, "_tied_weights_keys", None)
@@ -817,7 +826,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 module, device, key_to_file, dtype, train_dtype,
                 keep_in_fp32_modules, tied_weights_keys, quantize=True, key_prefix=key_prefix,
                 source_key_map=source_key_map, part_name=part_name, dest_pool=dest_pool, fallback_dtype=fallback_dtype,
-                tensor_hooks=tensor_hooks, allow_meta_prefixes=allow_meta_prefixes)
+                tensor_hooks=tensor_hooks, tensor_slices=tensor_slices, allow_meta_prefixes=allow_meta_prefixes)
 
         return sub_module, materialize_fn
 

@@ -14,6 +14,7 @@ from modules.util.checkpointing_util import (
     enable_checkpointing_for_qwen3vl_encoder_layers,
 )
 from modules.util.config.TrainConfig import TrainConfig
+from modules.util.ideogram_text_cache import PROJECTED_TEXT_FEATURES
 from modules.util.TrainProgress import TrainProgress
 
 import torch
@@ -83,13 +84,14 @@ class BaseIdeogramSetup(
             grid_w = latent_width // 2
             num_image_tokens = grid_h * grid_w
 
+            projected_text = batch.get(PROJECTED_TEXT_FEATURES)
             text_encoder_output, text_lengths = model.encode_text(
                 train_device=self.train_device,
                 batch_size=batch_size,
                 rand=rand,
                 tokens=batch.get('tokens'),
                 tokens_mask=batch.get('tokens_mask'),
-                text_encoder_output=batch.get('text_encoder_hidden_state'),
+                text_encoder_output=projected_text if projected_text is not None else batch.get('text_encoder_hidden_state'),
                 text_encoder_dropout_probability=config.text_encoder.dropout_probability if not deterministic else None,
             )
             max_text_tokens = text_encoder_output.shape[1]
@@ -136,14 +138,16 @@ class BaseIdeogramSetup(
             # sigma is the noise fraction from _add_noise_continuous, so model time = 1 - sigma (matches the sampler).
             model_time = (1.0 - sigma).reshape(batch_size)
 
+            text_conditioning = {'projected_text_features': llm_features} if projected_text is not None else {}
             predicted = model.transformer(
                 hidden_states=hidden_states,
                 timestep=model_time,
-                encoder_hidden_states=llm_features,
+                encoder_hidden_states=None if projected_text is not None else llm_features,
                 position_ids=position_ids,
                 segment_ids=segment_ids,
                 indicator=indicator,
                 return_dict=False,
+                **text_conditioning,
             )[0]
             predicted_flow = predicted[:, max_text_tokens:].float()
 
@@ -185,4 +189,8 @@ class BaseIdeogramSetup(
 
     def prepare_text_caching(self, model: IdeogramModel, config: TrainConfig):
         model.materialize_only("text_encoder")
+        if model.text_projection_cache is not None:
+            # The isolated projection snapshot is small enough to accompany Qwen;
+            # do not materialize the entire transformer just to cache text.
+            model.text_projection_cache.to(device=self.train_device)
         model.eval()

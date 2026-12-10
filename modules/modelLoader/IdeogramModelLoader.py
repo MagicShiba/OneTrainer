@@ -6,6 +6,7 @@ from modules.modelLoader.GenericFineTuneModelLoader import make_fine_tune_model_
 from modules.modelLoader.GenericLoRAModelLoader import make_lora_model_loader
 from modules.modelLoader.mixin.HFModelLoaderMixin import HFModelLoaderMixin
 from modules.modelLoader.mixin.LoRALoaderMixin import LoRALoaderMixin
+from modules.module.IdeogramTransformer import IdeogramTransformer
 from modules.module.TrainingAdapter import (
     ADAPTER_DISABLED_VALUES,
     DEFAULT_IDEOGRAM_4_6_TRAINING_ADAPTER_FILE,
@@ -35,7 +36,6 @@ import torch
 from diffusers import (
     AutoencoderKLFlux2,
     FlowMatchEulerDiscreteScheduler,
-    Ideogram4Transformer2DModel,
 )
 from transformers import AutoTokenizer, Qwen3VLConfig, Qwen3VLModel
 
@@ -105,7 +105,7 @@ class IdeogramModelLoader(
             stream_from_disk: bool,
     ):
         model.transformer, model.materialize_fn["transformer"] = self._load_transformer(
-            Ideogram4Transformer2DModel,
+            IdeogramTransformer,
             weight_dtypes,
             base_model_name,
             "",
@@ -119,7 +119,7 @@ class IdeogramModelLoader(
         if include_unconditional_transformer and not model_type.is_ideogram_4_6():
             model.unconditional_transformer, model.materialize_fn["unconditional_transformer"] = \
                 self._load_diffusers_sub_module(
-                    Ideogram4Transformer2DModel,
+                    IdeogramTransformer,
                     weight_dtypes.unconditional_transformer,
                     weight_dtypes.train_dtype,
                     base_model_name,
@@ -233,7 +233,7 @@ class IdeogramModelLoader(
             dtype: DataType,
             train_dtype: DataType,
             quantization: QuantizationConfig,
-    ) -> Ideogram4Transformer2DModel:
+    ) -> IdeogramTransformer:
         state_dict = self.__read_component(path, "transformer")
 
         state_dict, dropped_reference = transformer_state_dict_to_diffusers(state_dict)
@@ -244,7 +244,7 @@ class IdeogramModelLoader(
 
         config = transformer_config_from_state_dict(state_dict)
         with accelerate.init_empty_weights():
-            transformer = Ideogram4Transformer2DModel(**config)
+            transformer = IdeogramTransformer(**config)
         self.__assign_state_dict(transformer, state_dict, "transformer")
         # the checkpoint tensors now live in the module; dropping the dict lets a quantizing pass below free them
         del state_dict
@@ -265,7 +265,7 @@ class IdeogramModelLoader(
 
         shapes = read_checkpoint_shapes(path)
         with accelerate.init_empty_weights():
-            transformer = Ideogram4Transformer2DModel(**transformer_config_from_state_dict(shapes))
+            transformer = IdeogramTransformer(**transformer_config_from_state_dict(shapes))
         self._prepare_streamed_skeleton(transformer, dtype, [], quantization)
 
         key_map, row_ranges, dropped_reference = transformer_key_plan(shapes)
@@ -410,7 +410,7 @@ class IdeogramModelLoader(
                 model.materialize_fn["transformer"] = None
         elif model_names.transformer_model:
             model.transformer, model.materialize_fn["transformer"] = self._load_diffusers_sub_module(
-                Ideogram4Transformer2DModel,
+                IdeogramTransformer,
                 weight_dtypes.transformer,
                 weight_dtypes.train_dtype,
                 model_names.transformer_model,
@@ -420,7 +420,7 @@ class IdeogramModelLoader(
             )
         elif base_is_source:
             model.transformer, model.materialize_fn["transformer"] = self._load_transformer(
-                Ideogram4Transformer2DModel,
+                IdeogramTransformer,
                 weight_dtypes,
                 base_model_name,
                 "",
@@ -487,7 +487,7 @@ class IdeogramModelLoader(
         if model_names.include_unconditional_transformer and base_is_source and not model_type.is_ideogram_4_6():
             model.unconditional_transformer, model.materialize_fn["unconditional_transformer"] = \
                 self._load_diffusers_sub_module(
-                    Ideogram4Transformer2DModel,
+                    IdeogramTransformer,
                     weight_dtypes.unconditional_transformer,
                     weight_dtypes.train_dtype,
                     base_model_name,

@@ -1,3 +1,4 @@
+import copy
 import math
 from contextlib import nullcontext
 from random import Random
@@ -64,6 +65,8 @@ class IdeogramModel(BaseModel):
         self.transformer_lora = None
         self.lora_state_dict = None
         self.training_adapter = None
+        self.text_projection_cache_checked = False
+        self.text_projection_cache = None
 
     def fusion_groups(self) -> list | None:
         # Ideogram4 fuses q/k/v into one qkv Linear per block; everything else in the transformer -- including
@@ -84,9 +87,19 @@ class IdeogramModel(BaseModel):
         ]
 
     def create_pipeline(self) -> DiffusionPipeline:
+        def pipeline_transformer(transformer):
+            if transformer is None:
+                return None
+            # The training subclass only adds an input shortcut. Export/sample
+            # through an upstream-typed shallow view so diffusers writes its
+            # standard library/class names, not a OneTrainer-only dependency.
+            view = copy.copy(transformer)
+            view.__class__ = Ideogram4Transformer2DModel
+            return view
+
         return Ideogram4Pipeline(
-            transformer=self.transformer,
-            unconditional_transformer=self.unconditional_transformer,
+            transformer=pipeline_transformer(self.transformer),
+            unconditional_transformer=pipeline_transformer(self.unconditional_transformer),
             vae=self.vae,
             text_encoder=self.text_encoder,
             tokenizer=self.tokenizer,

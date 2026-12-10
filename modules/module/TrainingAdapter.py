@@ -135,6 +135,9 @@ class TrainingAdapter:
         if not self._layers:
             raise ValueError("training adapter contains no lora_A/lora_B tensors")
 
+    def targets_any(self, modules) -> bool:
+        return any(layer.module is module for layer in self._layers for module in modules)
+
     def set_enabled(self, enabled: bool):
         for layer in self._layers:
             layer.enabled = enabled

@@ -55,6 +55,8 @@ class IdeogramFineTuneSetup(
             model: IdeogramModel,
             config: TrainConfig,
     ):
+        if model.text_projection_cache is not None:
+            model.text_projection_cache.to(device='cpu')
         vae_on_train_device = not config.latent_caching
         text_encoder_on_train_device = not config.latent_caching
 

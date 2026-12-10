@@ -2,11 +2,18 @@ import os
 
 from modules.dataLoader.BaseDataLoader import BaseDataLoader
 from modules.dataLoader.mixin.DataLoaderText2ImageMixin import DataLoaderText2ImageMixin
+from modules.dataLoader.ProjectIdeogramText import ProjectIdeogramText
 from modules.model.IdeogramModel import PROMPT_MAX_LENGTH, IdeogramModel
 from modules.modelSetup.BaseIdeogramSetup import BaseIdeogramSetup
 from modules.util import factory
 from modules.util.config.TrainConfig import TrainConfig
 from modules.util.enum.ModelType import ModelType
+from modules.util.ideogram_text_cache import (
+    PROJECTED_TEXT_FEATURES,
+    TEXT_FEATURES,
+    create_projection_snapshot,
+    projection_cache_reason,
+)
 from modules.util.TrainProgress import TrainProgress
 
 from mgds.pipelineModules.DecodeTokens import DecodeTokens
@@ -58,6 +65,8 @@ class IdeogramBaseDataLoader(
 
         if config.latent_caching:
             modules.append(prune_masked_tokens)
+            if model.text_projection_cache is not None:
+                modules.append(ProjectIdeogramText(model))
 
         return modules
 
@@ -69,14 +78,15 @@ class IdeogramBaseDataLoader(
 
         image_aggregate_names = ['crop_resolution', 'image_path']
 
+        feature_name = PROJECTED_TEXT_FEATURES if model.text_projection_cache is not None else TEXT_FEATURES
         text_split_names = []
 
         sort_names = image_aggregate_names + image_split_names + [
-            'prompt', 'tokens', 'tokens_mask', 'text_encoder_hidden_state',
+            'prompt', 'tokens', 'tokens_mask', feature_name,
             'concept'
         ]
 
-        text_split_names += ['tokens', 'tokens_mask', 'text_encoder_hidden_state']
+        text_split_names += ['tokens', 'tokens_mask', feature_name]
 
         return self._cache_modules_from_names(
             model, model_setup,
@@ -89,7 +99,8 @@ class IdeogramBaseDataLoader(
         )
 
     def _output_modules(self, config: TrainConfig, model: IdeogramModel, model_setup: BaseIdeogramSetup):
-        pad_masked_tokens = PadMaskedTokens(tokens_name='tokens', tokens_mask_name='tokens_mask', hidden_state_name='text_encoder_hidden_state', max_length=PROMPT_MAX_LENGTH)
+        feature_name = PROJECTED_TEXT_FEATURES if model.text_projection_cache is not None else TEXT_FEATURES
+        pad_masked_tokens = PadMaskedTokens(tokens_name='tokens', tokens_mask_name='tokens_mask', hidden_state_name=feature_name, max_length=PROMPT_MAX_LENGTH)
 
         output_names = [
             'image_path', 'latent_image',
@@ -102,7 +113,7 @@ class IdeogramBaseDataLoader(
         if config.masked_training or config.model_type.has_mask_input():
             output_names.append('latent_mask')
 
-        output_names.append('text_encoder_hidden_state')
+        output_names.append(feature_name)
 
         output_module_list = self._output_modules_from_out_names(
             model, model_setup,
@@ -154,6 +165,18 @@ class IdeogramBaseDataLoader(
             train_progress: TrainProgress,
             is_validation: bool = False,
     ):
+        # setup_model has already expanded the user's effective filters and
+        # installed PEFT adapters. Check once before any cache is opened, even
+        # on a cache hit; train/validation share the same frozen snapshot.
+        if not model.text_projection_cache_checked:
+            reason = projection_cache_reason(model, config)
+            if reason is None:
+                model.text_projection_cache = create_projection_snapshot(model)
+                print('Ideogram text cache: frozen norm+projection, '
+                      f'{model.transformer.config.llm_features_dim} -> {model.transformer.hidden_size} features/token')
+            else:
+                print(f'Ideogram text cache: raw encoder features ({reason})')
+            model.text_projection_cache_checked = True
         return DataLoaderText2ImageMixin._create_dataset(self,
             config, model, model_setup, train_progress, is_validation,
             aspect_bucketing_quantization=64,

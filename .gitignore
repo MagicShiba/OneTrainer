@@ -55,3 +55,6 @@ config_diff.txt
 # macOS
 **/.DS_Store
 CLAUDE.md
+
+# agent workspace data
+.workbuddy/

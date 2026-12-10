@@ -30,10 +30,7 @@ from modules.util.ideogram_single_file_util import (
 from modules.util.ModelNames import ModelNames
 from modules.util.ModelWeightDtypes import ModelWeightDtypes
 
-import accelerate
-import huggingface_hub
 import torch
-from huggingface_hub import hf_hub_download
 
 from diffusers import (
     AutoencoderKLFlux2,
@@ -41,6 +38,10 @@ from diffusers import (
     Ideogram4Transformer2DModel,
 )
 from transformers import AutoTokenizer, Qwen3VLConfig, Qwen3VLModel
+
+import accelerate
+import huggingface_hub
+from huggingface_hub import hf_hub_download
 
 # the text encoder is stock Qwen3-VL-8B-Instruct: a single-file text encoder has no config of its own, so the
 # config (and the tokenizer, when no base repository is given) comes from the public Qwen repo
@@ -216,6 +217,16 @@ class IdeogramModelLoader(
         if missing:
             raise ValueError(f"{label} checkpoint is missing tensors: {_sample_keys(missing)}")
 
+    def __read_component(self, path: str, label: str) -> dict[str, torch.Tensor]:
+        """Resolve, read and dequantize one component file; the status lines are shared by all three."""
+        path = self._resolve_single_file(path)
+        print(f"Loading {label} from {path}")
+
+        state_dict, dequantized = dequantize_file(path, torch.bfloat16)
+        if dequantized:
+            print(f"  - dequantized {dequantized} convrot quantized modules")
+        return state_dict
+
     def __load_transformer_file(
             self,
             path: str,
@@ -223,12 +234,7 @@ class IdeogramModelLoader(
             train_dtype: DataType,
             quantization: QuantizationConfig,
     ) -> Ideogram4Transformer2DModel:
-        path = self._resolve_single_file(path)
-        print(f"Loading transformer from {path}")
-
-        state_dict, dequantized = dequantize_file(path, torch.bfloat16)
-        if dequantized:
-            print(f"  - dequantized {dequantized} convrot quantized modules")
+        state_dict = self.__read_component(path, "transformer")
 
         state_dict, dropped_reference = transformer_state_dict_to_diffusers(state_dict)
         if dropped_reference:
@@ -258,7 +264,10 @@ class IdeogramModelLoader(
         print(f"Streaming transformer from {path}")
 
         shapes = read_checkpoint_shapes(path)
-        transformer = self.__empty_transformer(shapes, dtype, quantization)
+        with accelerate.init_empty_weights():
+            transformer = Ideogram4Transformer2DModel(**transformer_config_from_state_dict(shapes))
+        self._prepare_streamed_skeleton(transformer, dtype, [], quantization)
+
         key_map, row_ranges, dropped_reference = transformer_key_plan(shapes)
         if dropped_reference:
             print(
@@ -271,13 +280,6 @@ class IdeogramModelLoader(
             quantization=quantization,
             tensor_hooks=self.__tensor_hooks(path, key_map, row_ranges),
         )
-
-    def __empty_transformer(self, shapes, dtype: DataType, quantization: QuantizationConfig):
-        config = transformer_config_from_state_dict(shapes)
-        with accelerate.init_empty_weights():
-            transformer = Ideogram4Transformer2DModel(**config)
-        self._prepare_streamed_skeleton(transformer, dtype, [], quantization)
-        return transformer
 
     @staticmethod
     def __tensor_hooks(path: str, key_map: dict[str, str], row_ranges: dict[str, tuple[int, int]]):
@@ -302,12 +304,7 @@ class IdeogramModelLoader(
             dtype: DataType,
             train_dtype: DataType,
     ) -> Qwen3VLModel:
-        path = self._resolve_single_file(path)
-        print(f"Loading text encoder from {path}")
-
-        state_dict, dequantized = dequantize_file(path, torch.bfloat16)
-        if dequantized:
-            print(f"  - dequantized {dequantized} convrot quantized modules")
+        state_dict = self.__read_component(path, "text encoder")
         state_dict = text_encoder_state_dict_to_transformers(state_dict)
 
         config = Qwen3VLConfig.from_pretrained(
@@ -358,10 +355,7 @@ class IdeogramModelLoader(
             dtype: DataType,
             train_dtype: DataType,
     ) -> AutoencoderKLFlux2:
-        path = self._resolve_single_file(path)
-        print(f"Loading VAE from {path}")
-
-        state_dict = read_safetensors_file(path)
+        state_dict = self.__read_component(path, "VAE")
         for prefix in _VAE_PREFIXES:
             if state_dict and all(key.startswith(prefix) for key in state_dict):
                 state_dict = {key[len(prefix):]: value for key, value in state_dict.items()}

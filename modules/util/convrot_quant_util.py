@@ -132,72 +132,28 @@ def dequantize_entry(codes: Tensor, scales: Tensor, config: dict, dtype: torch.d
     return rotate_last_dim(weight, rot_size).to(dtype)
 
 
-def _iter_markers(keys: list[str]) -> set[str]:
+def _iter_markers(keys) -> set[str]:
     """The module prefixes a checkpoint marks as quantized."""
     return {key[: -len(COMFY_QUANT_MARKER)] for key in keys if key.endswith(COMFY_QUANT_MARKER)}
 
 
-def dequantize_state_dict(state_dict: dict[str, Tensor], dtype: torch.dtype) -> tuple[dict[str, Tensor], int]:
-    """Dequantize an already-loaded checkpoint. Returns (state_dict, num_modules).
+def dequantize_file(path: str, dtype: torch.dtype) -> tuple[dict[str, Tensor], int]:
+    """Read a checkpoint and dequantize it. Returns (state_dict, num_modules).
 
     Markers, scales and comfy attention blobs are dropped, so the result loads
-    into a plain float module tree.
-    """
-    marker_prefixes = _iter_markers(list(state_dict.keys()))
-    if not marker_prefixes:
-        return dict(state_dict), 0
-
-    configs = {
-        prefix: parse_comfy_quant_marker(state_dict[prefix + COMFY_QUANT_MARKER])
-        for prefix in marker_prefixes
-    }
-
-    out: dict[str, Tensor] = {}
-    converted = 0
-    for key, value in state_dict.items():
-        if key.endswith(COMFY_QUANT_MARKER) or key.endswith(NON_WEIGHT_SUFFIXES):
-            continue
-
-        prefix, _, leaf = key.rpartition(".")
-        if prefix in configs:
-            if leaf == "weight_scale":
-                continue
-            if leaf == "weight":
-                scale_key = prefix + ".weight_scale"
-                if scale_key not in state_dict:
-                    raise ValueError(f"quantized module {prefix} has no weight_scale")
-                out[key] = dequantize_entry(value, state_dict[scale_key], configs[prefix], dtype)
-                converted += 1
-                continue
-        out[key] = value
-
-    return out, converted
-
-
-def dequantize_file(
-        path: str,
-        dtype: torch.dtype,
-        status_fn=None,
-) -> tuple[dict[str, Tensor], int]:
-    """Same as ``dequantize_state_dict`` but streams the file tensor by tensor.
-
-    Reading the whole int8 file into a dict and then dequantizing would hold
-    both copies at once (an extra ~half-model of RAM on a large transformer);
-    this holds only the dequantized result plus the single tensor in flight.
+    into a plain float module tree. Reading tensor by tensor keeps only the
+    dequantized result plus the single tensor in flight, instead of holding the
+    whole int8 file and its float copy at the same time.
     """
     out: dict[str, Tensor] = {}
     converted = 0
     with safe_open(path, framework="pt", device="cpu") as handle:
         keys = list(handle.keys())
         key_set = set(keys)
-        marker_prefixes = _iter_markers(keys)
         configs = {
             prefix: parse_comfy_quant_marker(handle.get_tensor(prefix + COMFY_QUANT_MARKER))
-            for prefix in marker_prefixes
+            for prefix in _iter_markers(keys)
         }
-
-        if status_fn is not None and configs:
-            status_fn(f"  - dequantizing {len(configs)} convrot/int8 modules")
 
         for key in keys:
             if key.endswith(COMFY_QUANT_MARKER) or key.endswith(NON_WEIGHT_SUFFIXES):
@@ -231,7 +187,7 @@ def read_quantization_map(path: str) -> dict[str, tuple[str, dict]]:
     out: dict[str, tuple[str, dict]] = {}
     with safe_open(path, framework="pt", device="cpu") as handle:
         keys = set(handle.keys())
-        for prefix in _iter_markers(list(keys)):
+        for prefix in _iter_markers(keys):
             scale_key = prefix + ".weight_scale"
             if scale_key not in keys:
                 raise ValueError(f"quantized module {prefix} has no weight_scale")

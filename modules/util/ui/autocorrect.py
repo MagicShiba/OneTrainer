@@ -5,7 +5,6 @@ from urllib.parse import urlparse
 
 from modules.util.enum.PathIOType import PathIOType
 
-_ENDS_WITH_EXT_RE = re.compile(r"\.[A-Za-z0-9]+$")
 _HUGGINGFACE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # a single file inside a repository: org/repo/file.ext, optionally in subfolders
 _HUGGINGFACE_FILE_RE = re.compile(
@@ -28,19 +27,18 @@ def _strip_matched_quotes(text: str) -> str:
 
 
 def is_huggingface_repo_or_file(value: str) -> bool:
+    """Whether the field holds a Hub reference that must not be rewritten as a path."""
     trimmed = value.strip()
 
-    if trimmed.startswith("https://"):
+    if trimmed.startswith(("http://", "https://")):
         parsed = urlparse(trimmed)
         if parsed.netloc not in {"huggingface.co", "huggingface.com"}:
             return False
         parts = parsed.path.strip("/").split("/")
-        if len(parts) < 2:
-            return False
-        if len(parts) >= 5 and parts[2] in {"resolve", "blob"}:
-            return bool(_ENDS_WITH_EXT_RE.search(parts[-1]))
-        # a bare repository URL ("/org/repo", "/org/repo/tree/main") names the repository itself
-        return bool(_HUGGINGFACE_REPO_RE.match("/".join(parts[:2])))
+        if len(parts) > 2 and parts[2] in {"resolve", "blob", "tree"}:
+            parts = parts[:2] + parts[4:]  # drop the marker and its revision
+        # the rest is the same as a bare reference: org/repo, or org/repo/file.ext
+        trimmed = "/".join(parts)
 
     if len(trimmed) > 128:
         return False
@@ -53,7 +51,6 @@ def is_huggingface_repo_or_file(value: str) -> bool:
     if len(trimmed) >= 2 and trimmed[1] == ":" and trimmed[0].isalpha():
         return False
 
-    # "org/repo" names a repository; "org/repo/file.safetensors" names one file inside it
     if trimmed.count("/") == 1:
         return bool(_HUGGINGFACE_REPO_RE.match(trimmed))
     return bool(_HUGGINGFACE_FILE_RE.match(trimmed))

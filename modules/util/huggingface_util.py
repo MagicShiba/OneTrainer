@@ -31,9 +31,7 @@ def split_hub_path(value: str) -> tuple[str, str] | None:
             return None
         # drop the resolve/blob/tree marker and its revision: neither is part of the download reference
         rest = parts[2:]
-        if rest and rest[0] in {"resolve", "blob"}:
-            rest = rest[2:]
-        elif rest and rest[0] == "tree":
+        if rest and rest[0] in {"resolve", "blob", "tree"}:
             rest = rest[2:]
         return "/".join(parts[:2]), "/".join(rest)
 

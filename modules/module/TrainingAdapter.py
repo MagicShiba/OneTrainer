@@ -79,6 +79,7 @@ class _AdaptedLinear:
             self.b = self.b.to(dtype=dtype)
 
     def remove(self):
+        """Unwrap the layer, leaving it exactly as it was."""
         if self._orig_forward is not None:
             self.module.forward = self._orig_forward
             self._orig_forward = None
@@ -114,7 +115,6 @@ class TrainingAdapter:
             state_dict: Mapping[str, Tensor],
             scale: float = 1.0,
     ):
-        self.enabled = True
         self.scale = scale
         self._layers: list[_AdaptedLinear] = []
 
@@ -136,7 +136,6 @@ class TrainingAdapter:
             raise ValueError("training adapter contains no lora_A/lora_B tensors")
 
     def set_enabled(self, enabled: bool):
-        self.enabled = enabled
         for layer in self._layers:
             layer.enabled = enabled
 
@@ -210,7 +209,7 @@ def _adapter_pairs(state_dict: Mapping[str, Tensor]) -> Iterator[tuple[str, Tens
                     f"training adapter qkv output {b.shape[0]} is not divisible by {len(_QKV_LEAVES)}"
                 )
             base = prefix[: -len("attention.qkv")]
-            for leaf, chunk in zip(_QKV_LEAVES, b.chunk(len(_QKV_LEAVES), dim=0)):
+            for leaf, chunk in zip(_QKV_LEAVES, b.chunk(len(_QKV_LEAVES), dim=0), strict=True):
                 yield base + leaf, a, chunk, tensor_scale
         elif prefix.endswith("attention.o"):
             yield prefix[: -len("attention.o")] + "attention.to_out.0", a, b, tensor_scale

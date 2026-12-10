@@ -16,12 +16,11 @@ are not, and those keep the architecture defaults the checkpoint was trained
 with -- the same assumption AI-Toolkit's loader makes.
 """
 
-from torch import Tensor
-
 from modules.util.convrot_quant_util import COMFY_QUANT_MARKER, NON_WEIGHT_SUFFIXES
 
-from safetensors import safe_open
+from torch import Tensor
 
+from safetensors import safe_open
 
 # prefixes comfy repacks put in front of the transformer keys
 _TRANSFORMER_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "transformer.")
@@ -48,22 +47,10 @@ def read_safetensors_file(path: str) -> dict[str, Tensor]:
     """Read a checkpoint into memory tensor by tensor (mmap backed, no pickle)."""
     state_dict: dict[str, Tensor] = {}
     with safe_open(path, framework="pt", device="cpu") as handle:
-        for key in handle.keys():
+        # safe_open is neither iterable nor a mapping, so keys() is the only way in (SIM118 is a false positive)
+        for key in handle.keys():  # noqa: SIM118
             state_dict[key] = handle.get_tensor(key)
     return state_dict
-
-
-def strip_transformer_prefix(state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-    """Drop a comfy repack's top prefix, if the whole file carries one."""
-    prefix = _transformer_prefix(state_dict.keys())
-    if prefix is None:
-        return state_dict
-    return {key[len(prefix):]: value for key, value in state_dict.items()}
-
-
-def is_original_layout(state_dict: dict[str, Tensor]) -> bool:
-    """True for the fused-qkv native layout, False for diffusers' split q/k/v."""
-    return any(key.endswith("attention.qkv.weight") for key in state_dict)
 
 
 def read_checkpoint_shapes(path: str) -> dict[str, tuple[int, ...]]:
@@ -73,7 +60,7 @@ def read_checkpoint_shapes(path: str) -> dict[str, tuple[int, ...]]:
     stay cheap even for a 16 GB file that is about to be streamed.
     """
     with safe_open(path, framework="pt", device="cpu") as handle:
-        return {key: tuple(handle.get_slice(key).get_shape()) for key in handle.keys()}
+        return {key: tuple(handle.get_slice(key).get_shape()) for key in handle.keys()}  # noqa: SIM118
 
 
 def _shape_of(value) -> tuple[int, ...]:
@@ -159,8 +146,7 @@ def text_encoder_key_plan(keys) -> dict[str, str]:
 
 def transformer_state_dict_to_diffusers(state_dict: dict[str, Tensor]) -> tuple[dict[str, Tensor], int]:
     """Native/Comfy layout -> diffusers layout. Returns (state_dict, dropped_ref_tensors)."""
-    key_map, row_ranges, dropped_reference = transformer_key_plan(
-        {key: tuple(value.shape) for key, value in state_dict.items()})
+    key_map, row_ranges, dropped_reference = transformer_key_plan(state_dict)
 
     out: dict[str, Tensor] = {}
     for target, source in key_map.items():

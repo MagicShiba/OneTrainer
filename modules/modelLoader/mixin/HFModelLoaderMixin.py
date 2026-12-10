@@ -5,6 +5,7 @@ import os
 import queue
 import threading
 from abc import ABCMeta
+from collections.abc import Callable
 from itertools import chain, repeat
 
 from modules.module.quantized.mixin.QuantizedModuleMixin import QuantizedModuleMixin
@@ -59,6 +60,7 @@ def __stream_reader(
         done,
         stop: threading.Event,
         open_lock,
+        tensor_hooks: dict[str, Callable[[torch.Tensor, object], torch.Tensor]] | None = None,
 ):
     # Each reader owns at most one shard handle. Explicit closure also releases storage when an exception's
     # traceback keeps this frame alive. The queue bounds tensor count, including neither blocked producers nor casts.
@@ -83,6 +85,11 @@ def __stream_reader(
                 read_key = source_key_map.get(item[0], item[0]) if source_key_map else item[0]
                 # mmap needs a clone to detach from the shard; pread already returns independently owned storage.
                 value = handle.get_tensor(read_key) if backend == "pread" else handle.get_tensor(read_key).clone()
+                # a hook rebuilds a tensor the file does not store 1:1 (dequantized int8, a slice of a fused
+                # projection); it runs on the reader thread so the work overlaps the main thread's transfer
+                hook = tensor_hooks.get(item[0]) if tensor_hooks else None
+                if hook is not None:
+                    value = hook(value, handle)
                 out_queue.put((item, value))
                 del value
     except Exception as e:
@@ -166,12 +173,15 @@ def stream_module_from_checkpoint(
         part_name: str | None = None,
         dest_pool=None,
         fallback_dtype: DataType = DataType.BFLOAT_16,
+        tensor_hooks: dict[str, Callable[[torch.Tensor, object], torch.Tensor]] | None = None,
+        allow_meta_prefixes: tuple[str, ...] = (),
 ):
     from modules.module.quantized.LinearA8 import LinearA8
 
     # Fill a meta skeleton by streaming its checkpoint weights one tensor at a time, so the full checkpoint never lands
     # in RAM. key_prefix scopes the lookup to one sub-module; keys stay checkpoint-absolute. dest_pool routes
-    # non-quantized weights straight into a MemPool (quantized modules pack in the default pool).
+    # non-quantized weights straight into a MemPool (quantized modules pack in the default pool). tensor_hooks lets a
+    # loader rebuild a tensor the file does not store 1:1 (dequantized int8, a slice of a fused projection).
     def dest_pool_for(sub_module):
         return dest_pool if (dest_pool is not None and not is_quantized_module(sub_module)) else None
 
@@ -241,7 +251,7 @@ def stream_module_from_checkpoint(
     threads = [
         threading.Thread(
             target=__stream_reader,
-            args=(tid, nthreads, work, key_to_file, source_key_map, out_queue, done, stop, open_lock),
+            args=(tid, nthreads, work, key_to_file, source_key_map, out_queue, done, stop, open_lock, tensor_hooks),
             name=f"stream-reader-{tid}", daemon=True,
         )
         for tid in range(nthreads)
@@ -298,8 +308,11 @@ def stream_module_from_checkpoint(
 
     # a tensor whose key did not resolve stays on the meta skeleton, and would only surface deep inside the first
     # forward as an error naming neither the key nor the lookup. Runs last: a tie target is meta until the fill above.
+    # allow_meta_prefixes exempts parts a checkpoint legitimately omits (Ideogram's text-to-image repacks ship no
+    # vision tower), which would otherwise fail a load that only ever runs the text path.
     on_meta = next((name for name, tensor in chain(module.named_parameters(), module.named_buffers())
-                    if tensor.is_meta), None)
+                    if tensor.is_meta
+                    and not ".".join(p for p in (key_prefix, name) if p).startswith(allow_meta_prefixes)), None)
     if on_meta is not None:
         raise RuntimeError(
             f"no checkpoint key resolved for {'.'.join(p for p in (key_prefix, on_meta) if p)}, left on meta")
@@ -598,10 +611,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 return sub_module, None
 
         keep_in_fp32_modules = module_type._keep_in_fp32_modules or []
-        replace_linear_with_quantized_layers(sub_module, dtype, keep_in_fp32_modules, None, copy_parameters=False)
-        # stamp with train_dtype=None: the per-part train_dtype is only known at materialize, so keep-in-fp32 and
-        # quantized-leftover params stay fp32 in the skeleton (a safe budget over-estimate); see _intended_float_dtype
-        _stamp_skeleton_float_dtypes(sub_module, dtype, None, keep_in_fp32_modules)
+        self._prepare_streamed_skeleton(sub_module, dtype, keep_in_fp32_modules)
 
         key_to_file = self.__resolve_shard_key_to_file(
             pretrained_model_name_or_path, subfolder,
@@ -631,7 +641,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 source_key_map[renamed] = key
             key_to_file = renamed_key_to_file
 
-        return self.__finish_sub_module_load(
+        return self._finish_sub_module_load(
             sub_module, dtype, train_dtype, keep_in_fp32_modules, key_to_file, source_key_map=source_key_map)
 
     def __resolve_shard_key_to_file(
@@ -740,11 +750,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 return sub_module, None
 
         keep_in_fp32_modules = module_type._keep_in_fp32_modules or []
-        replace_linear_with_quantized_layers(sub_module, dtype, keep_in_fp32_modules, quantization, copy_parameters=False)
-        fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
-        # stamp with train_dtype=None: the per-part train_dtype is only known at materialize, so keep-in-fp32 and
-        # quantized-leftover params stay fp32 in the skeleton (a safe budget over-estimate); see _intended_float_dtype
-        _stamp_skeleton_float_dtypes(sub_module, dtype, None, keep_in_fp32_modules, fallback_dtype)
+        self._prepare_streamed_skeleton(sub_module, dtype, keep_in_fp32_modules, quantization)
 
         key_to_file = self.__resolve_shard_key_to_file(
             pretrained_model_name_or_path, subfolder,
@@ -759,10 +765,29 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
         if hasattr(sub_module, '_fix_state_dict_keys_on_load'):
             sub_module._fix_state_dict_keys_on_load(key_to_file)
 
-        return self.__finish_sub_module_load(
+        return self._finish_sub_module_load(
             sub_module, dtype, train_dtype, keep_in_fp32_modules, key_to_file, quantization=quantization)
 
-    def __finish_sub_module_load(
+    def _prepare_streamed_skeleton(
+            self,
+            sub_module: nn.Module,
+            dtype: DataType,
+            keep_in_fp32_modules: list[str] | None,
+            quantization: QuantizationConfig | None = None,
+    ):
+        """Turn a meta skeleton into one the stream can fill: quantized linears in place, stamps applied.
+
+        Shared by the stock diffusers/transformers loaders and anything that streams from its own checkpoint file
+        (Ideogram's single-file components), so both end up with the same skeleton contract.
+        """
+        keep_in_fp32_modules = keep_in_fp32_modules or []
+        replace_linear_with_quantized_layers(sub_module, dtype, keep_in_fp32_modules, quantization, copy_parameters=False)
+        fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
+        # stamp with train_dtype=None: the per-part train_dtype is only known at materialize, so keep-in-fp32 and
+        # quantized-leftover params stay fp32 in the skeleton (a safe budget over-estimate); see _intended_float_dtype
+        _stamp_skeleton_float_dtypes(sub_module, dtype, None, keep_in_fp32_modules, fallback_dtype)
+
+    def _finish_sub_module_load(
             self,
             sub_module: nn.Module,
             dtype: DataType,
@@ -772,6 +797,8 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             source_key_map: dict[str, str] | None = None,
             *,
             quantization: QuantizationConfig | None = None,
+            tensor_hooks: dict[str, Callable[[torch.Tensor, object], torch.Tensor]] | None = None,
+            allow_meta_prefixes: tuple[str, ...] = (),
     ):
         tied_weights_keys = getattr(sub_module, "_tied_weights_keys", None)
         fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
@@ -789,7 +816,8 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             stream_module_from_checkpoint(
                 module, device, key_to_file, dtype, train_dtype,
                 keep_in_fp32_modules, tied_weights_keys, quantize=True, key_prefix=key_prefix,
-                source_key_map=source_key_map, part_name=part_name, dest_pool=dest_pool, fallback_dtype=fallback_dtype)
+                source_key_map=source_key_map, part_name=part_name, dest_pool=dest_pool, fallback_dtype=fallback_dtype,
+                tensor_hooks=tensor_hooks, allow_meta_prefixes=allow_meta_prefixes)
 
         return sub_module, materialize_fn
 

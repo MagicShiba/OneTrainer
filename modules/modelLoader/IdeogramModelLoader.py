@@ -14,13 +14,16 @@ from modules.module.TrainingAdapter import (
 )
 from modules.util import huggingface_util
 from modules.util.config.TrainConfig import QuantizationConfig
-from modules.util.convrot_quant_util import dequantize_file
+from modules.util.convrot_quant_util import dequantize_entry, dequantize_file, read_quantization_map
 from modules.util.enum.DataType import DataType
 from modules.util.enum.ModelType import ModelType
 from modules.util.ideogram_single_file_util import (
+    read_checkpoint_shapes,
     read_safetensors_file,
+    text_encoder_key_plan,
     text_encoder_state_dict_to_transformers,
     transformer_config_from_state_dict,
+    transformer_key_plan,
     transformer_state_dict_to_diffusers,
     vae_config_from_state_dict,
 )
@@ -50,6 +53,19 @@ _VAE_PREFIXES = ("first_stage_model.", "vae.")
 def _sample_keys(keys: list[str], limit: int = 5) -> str:
     shown = ", ".join(keys[:limit])
     return shown + (f" (+{len(keys) - limit} more)" if len(keys) > limit else "")
+
+
+def _checkpoint_tensor_hook(dequant_spec, rows: tuple[int, int] | None):
+    """Rebuild one streamed tensor from what the file actually stores."""
+    def hook(value: torch.Tensor, handle) -> torch.Tensor:
+        if dequant_spec is not None:
+            scale_key, config = dequant_spec
+            value = dequantize_entry(value, handle.get_tensor(scale_key), config, torch.float32)
+        if rows is not None:
+            value = value[rows[0]:rows[1]]
+        return value
+
+    return hook
 
 
 class IdeogramModelLoader(
@@ -224,8 +240,61 @@ class IdeogramModelLoader(
         with accelerate.init_empty_weights():
             transformer = Ideogram4Transformer2DModel(**config)
         self.__assign_state_dict(transformer, state_dict, "transformer")
+        # the checkpoint tensors now live in the module; dropping the dict lets a quantizing pass below free them
+        del state_dict
 
         return self._convert_diffusers_sub_module_to_dtype(transformer, dtype, train_dtype, quantization)
+
+    def __load_transformer_streamed(
+            self,
+            path: str,
+            dtype: DataType,
+            train_dtype: DataType,
+            quantization: QuantizationConfig,
+    ):
+        # Same conversion as above, but planned from the file header and applied one tensor at a time while the
+        # skeleton is filled: neither the bf16 checkpoint nor its dequantized form is ever fully resident.
+        path = self._resolve_single_file(path)
+        print(f"Streaming transformer from {path}")
+
+        shapes = read_checkpoint_shapes(path)
+        transformer = self.__empty_transformer(shapes, dtype, quantization)
+        key_map, row_ranges, dropped_reference = transformer_key_plan(shapes)
+        if dropped_reference:
+            print(
+                f"  - ignored {dropped_reference} reference-image tensors (text-to-image training only)"
+            )
+
+        return self._finish_sub_module_load(
+            transformer, dtype, train_dtype, [], dict.fromkeys(key_map, path),
+            source_key_map=key_map,
+            quantization=quantization,
+            tensor_hooks=self.__tensor_hooks(path, key_map, row_ranges),
+        )
+
+    def __empty_transformer(self, shapes, dtype: DataType, quantization: QuantizationConfig):
+        config = transformer_config_from_state_dict(shapes)
+        with accelerate.init_empty_weights():
+            transformer = Ideogram4Transformer2DModel(**config)
+        self._prepare_streamed_skeleton(transformer, dtype, [], quantization)
+        return transformer
+
+    @staticmethod
+    def __tensor_hooks(path: str, key_map: dict[str, str], row_ranges: dict[str, tuple[int, int]]):
+        """Per-key rebuilds the streaming reader applies after it reads the raw tensor.
+
+        Two cases, both invisible to the generic stream: an int8 convrot module has to be dequantized (its scale is
+        read alongside), and a fused qkv has to be sliced into the three attention projections.
+        """
+        quantized = read_quantization_map(path)
+        hooks = {}
+        for target, source in key_map.items():
+            spec = quantized.get(source)
+            rows = row_ranges.get(target)
+            if spec is None and rows is None:
+                continue
+            hooks[target] = _checkpoint_tensor_hook(spec, rows)
+        return hooks
 
     def __load_text_encoder_file(
             self,
@@ -249,8 +318,38 @@ class IdeogramModelLoader(
             text_encoder = Qwen3VLModel(config)
         # the vision tower is unused for text-to-image, and a repack may leave it out
         self.__assign_state_dict(text_encoder, state_dict, "text encoder", ignore_missing_prefixes=("visual.",))
+        # the checkpoint tensors now live in the module; dropping the dict lets a quantizing pass below free them
+        del state_dict
 
         return self._convert_transformers_sub_module_to_dtype(text_encoder, dtype, train_dtype)
+
+    def __load_text_encoder_streamed(
+            self,
+            path: str,
+            dtype: DataType,
+            train_dtype: DataType,
+    ):
+        path = self._resolve_single_file(path)
+        print(f"Streaming text encoder from {path}")
+
+        shapes = read_checkpoint_shapes(path)
+        key_map = text_encoder_key_plan(shapes.keys())
+
+        config = Qwen3VLConfig.from_pretrained(
+            QWEN3_VL_TEXT_ENCODER_REPO,
+            token=huggingface_hub.get_token(),
+        )
+        with accelerate.init_empty_weights():
+            text_encoder = Qwen3VLModel(config)
+        self._prepare_streamed_skeleton(text_encoder, dtype, [])
+
+        # the vision tower is unused for text-to-image, and a repack may leave it out
+        return self._finish_sub_module_load(
+            text_encoder, dtype, train_dtype, [], dict.fromkeys(key_map, path),
+            source_key_map=key_map,
+            tensor_hooks=self.__tensor_hooks(path, key_map, {}),
+            allow_meta_prefixes=("visual.",),
+        )
 
     def __load_vae_file(
             self,
@@ -296,21 +395,25 @@ class IdeogramModelLoader(
         if weight_dtypes.transformer.is_gguf():
             raise ValueError("GGUF checkpoints are not supported for Ideogram")
 
-        if stream_from_disk:
-            # a single file has no shard index to stream from, and the dequant/convert passes need the
-            # tensors anyway; say so rather than silently ignoring the setting
-            print("stream from disk is not used for components loaded from a single file")
-
         # transformer: explicit file, else explicit diffusers source, else the base model itself
         if self._is_single_file(model_names.transformer_model) or (
                 self._is_single_file(base_model_name) and not model_names.transformer_model):
-            model.transformer = self.__load_transformer_file(
-                model_names.transformer_model or base_model_name,
-                weight_dtypes.transformer,
-                weight_dtypes.train_dtype,
-                quantization,
-            )
-            model.materialize_fn["transformer"] = None
+            transformer_source = model_names.transformer_model or base_model_name
+            if stream_from_disk:
+                model.transformer, model.materialize_fn["transformer"] = self.__load_transformer_streamed(
+                    transformer_source,
+                    weight_dtypes.transformer,
+                    weight_dtypes.train_dtype,
+                    quantization,
+                )
+            else:
+                model.transformer = self.__load_transformer_file(
+                    transformer_source,
+                    weight_dtypes.transformer,
+                    weight_dtypes.train_dtype,
+                    quantization,
+                )
+                model.materialize_fn["transformer"] = None
         elif model_names.transformer_model:
             model.transformer, model.materialize_fn["transformer"] = self._load_diffusers_sub_module(
                 Ideogram4Transformer2DModel,
@@ -336,12 +439,19 @@ class IdeogramModelLoader(
         # text encoder
         text_encoder_source = model_names.text_encoder_model or (base_model_name if base_is_source else "")
         if self._is_single_file(text_encoder_source):
-            model.text_encoder = self.__load_text_encoder_file(
-                text_encoder_source,
-                weight_dtypes.text_encoder,
-                weight_dtypes.fallback_train_dtype,
-            )
-            model.materialize_fn["text_encoder"] = None
+            if stream_from_disk:
+                model.text_encoder, model.materialize_fn["text_encoder"] = self.__load_text_encoder_streamed(
+                    text_encoder_source,
+                    weight_dtypes.text_encoder,
+                    weight_dtypes.fallback_train_dtype,
+                )
+            else:
+                model.text_encoder = self.__load_text_encoder_file(
+                    text_encoder_source,
+                    weight_dtypes.text_encoder,
+                    weight_dtypes.fallback_train_dtype,
+                )
+                model.materialize_fn["text_encoder"] = None
         elif text_encoder_source:
             model.text_encoder, model.materialize_fn["text_encoder"] = self._load_text_encoder(
                 Qwen3VLModel,

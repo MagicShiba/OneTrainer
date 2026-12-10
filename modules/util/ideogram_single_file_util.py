@@ -16,8 +16,9 @@ are not, and those keep the architecture defaults the checkpoint was trained
 with -- the same assumption AI-Toolkit's loader makes.
 """
 
-import torch
 from torch import Tensor
+
+from modules.util.convrot_quant_util import COMFY_QUANT_MARKER, NON_WEIGHT_SUFFIXES
 
 from safetensors import safe_open
 
@@ -38,6 +39,10 @@ _TEXT_ENCODER_PREFIXES = (
     ("model.visual.", "visual."),
 )
 
+# tensors a quantized repack carries that have no module counterpart: the marker blob, the per-row scales
+# and attention hints. They never enter a key plan; the dequantization consumes them instead.
+_NON_MODULE_SUFFIXES = (COMFY_QUANT_MARKER, ".weight_scale", *NON_WEIGHT_SUFFIXES)
+
 
 def read_safetensors_file(path: str) -> dict[str, Tensor]:
     """Read a checkpoint into memory tensor by tensor (mmap backed, no pickle)."""
@@ -50,10 +55,10 @@ def read_safetensors_file(path: str) -> dict[str, Tensor]:
 
 def strip_transformer_prefix(state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
     """Drop a comfy repack's top prefix, if the whole file carries one."""
-    for prefix in _TRANSFORMER_PREFIXES:
-        if state_dict and all(key.startswith(prefix) for key in state_dict):
-            return {key[len(prefix):]: value for key, value in state_dict.items()}
-    return state_dict
+    prefix = _transformer_prefix(state_dict.keys())
+    if prefix is None:
+        return state_dict
+    return {key[len(prefix):]: value for key, value in state_dict.items()}
 
 
 def is_original_layout(state_dict: dict[str, Tensor]) -> bool:
@@ -61,70 +66,142 @@ def is_original_layout(state_dict: dict[str, Tensor]) -> bool:
     return any(key.endswith("attention.qkv.weight") for key in state_dict)
 
 
-def transformer_state_dict_to_diffusers(state_dict: dict[str, Tensor]) -> tuple[dict[str, Tensor], int]:
-    """Native/Comfy layout -> diffusers layout. Returns (state_dict, dropped_ref_tensors).
+def read_checkpoint_shapes(path: str) -> dict[str, tuple[int, ...]]:
+    """Key -> shape for a checkpoint, without reading a single weight.
+
+    The safetensors header holds the shapes, so config inference and the key plan
+    stay cheap even for a 16 GB file that is about to be streamed.
+    """
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        return {key: tuple(handle.get_slice(key).get_shape()) for key in handle.keys()}
+
+
+def _shape_of(value) -> tuple[int, ...]:
+    # config inference only needs shapes, so it accepts a tensor or a bare shape tuple
+    return tuple(value.shape) if isinstance(value, Tensor) else tuple(value)
+
+
+def _transformer_prefix(keys) -> str | None:
+    """The comfy top prefix this file carries, if every key has one."""
+    keys = list(keys)
+    for prefix in _TRANSFORMER_PREFIXES:
+        if keys and all(key.startswith(prefix) for key in keys):
+            return prefix
+    return None
+
+
+def transformer_key_plan(
+        shapes: dict[str, tuple[int, ...]] | dict[str, Tensor],
+) -> tuple[dict[str, str], dict[str, tuple[int, int]], int]:
+    """Checkpoint key -> diffusers key, as data instead of a converted dict.
+
+    Returns ``(key_map, row_ranges, dropped_reference)``: ``key_map`` maps each
+    module key to the checkpoint key it is read from, ``row_ranges`` gives the row
+    slice of the fused qkv for the three split projections. The whole-file reader
+    and the streaming loader both plan from this, so the two cannot drift apart.
 
     Two renames only: the fused ``qkv`` is split into ``to_q``/``to_k``/``to_v``
     along the output dim (q, k, v row order -- the inverse of the fusion
     OneTrainer's saver applies), and ``attention.o`` becomes
-    ``attention.to_out.0``. Everything else, reference projections included,
-    already carries its diffusers name.
+    ``attention.to_out.0``. Everything else already carries its diffusers name.
     """
-    state_dict = strip_transformer_prefix(state_dict)
+    prefix = _transformer_prefix(shapes.keys())
+    fused = any(key.endswith("attention.qkv.weight") for key in shapes)
 
-    out: dict[str, Tensor] = {}
+    key_map: dict[str, str] = {}
+    row_ranges: dict[str, tuple[int, int]] = {}
     dropped_reference = 0
-    fused = is_original_layout(state_dict)
 
-    for key, value in state_dict.items():
-        if key.startswith(_REFERENCE_KEY_PREFIXES):
+    for key, value in shapes.items():
+        if key.endswith(_NON_MODULE_SUFFIXES):
+            continue
+
+        module_key = key[len(prefix):] if prefix is not None else key
+        if module_key.startswith(_REFERENCE_KEY_PREFIXES):
             dropped_reference += 1
             continue
 
-        if fused and ".attention.qkv." in key:
-            head, _, leaf = key.partition(".attention.qkv.")
-            if value.shape[0] % 3 != 0:
-                raise ValueError(f"fused qkv {key} has {value.shape[0]} rows, not divisible by 3")
-            q, k, v = torch.chunk(value, 3, dim=0)
-            out[f"{head}.attention.to_q.{leaf}"] = q
-            out[f"{head}.attention.to_k.{leaf}"] = k
-            out[f"{head}.attention.to_v.{leaf}"] = v
+        if fused and ".attention.qkv." in module_key:
+            head, _, leaf = module_key.partition(".attention.qkv.")
+            rows = _shape_of(value)[0]
+            if rows % 3 != 0:
+                raise ValueError(f"fused qkv {key} has {rows} rows, not divisible by 3")
+            third = rows // 3
+            for index, leaf_name in enumerate(("to_q", "to_k", "to_v")):
+                target = f"{head}.attention.{leaf_name}.{leaf}"
+                key_map[target] = key
+                row_ranges[target] = (index * third, (index + 1) * third)
             continue
 
-        if ".attention.o." in key:
-            out[key.replace(".attention.o.", ".attention.to_out.0.")] = value
+        if ".attention.o." in module_key:
+            key_map[module_key.replace(".attention.o.", ".attention.to_out.0.")] = key
             continue
 
-        out[key] = value
+        key_map[module_key] = key
+
+    return key_map, row_ranges, dropped_reference
+
+
+def text_encoder_key_plan(keys) -> dict[str, str]:
+    """Comfy/transformers key -> ``Qwen3VLModel`` key, dropping ``lm_head``."""
+    key_map: dict[str, str] = {}
+    for key in keys:
+        if key.endswith(_NON_MODULE_SUFFIXES) or key.startswith("lm_head."):
+            continue
+        target = key
+        for comfy_prefix, transformers_prefix in _TEXT_ENCODER_PREFIXES:
+            if key.startswith(comfy_prefix):
+                target = transformers_prefix + key[len(comfy_prefix):]
+                break
+        key_map[target] = key
+    return key_map
+
+
+def transformer_state_dict_to_diffusers(state_dict: dict[str, Tensor]) -> tuple[dict[str, Tensor], int]:
+    """Native/Comfy layout -> diffusers layout. Returns (state_dict, dropped_ref_tensors)."""
+    key_map, row_ranges, dropped_reference = transformer_key_plan(
+        {key: tuple(value.shape) for key, value in state_dict.items()})
+
+    out: dict[str, Tensor] = {}
+    for target, source in key_map.items():
+        value = state_dict[source]
+        rows = row_ranges.get(target)
+        out[target] = value[rows[0]:rows[1]] if rows is not None else value
 
     return out, dropped_reference
 
 
-def transformer_config_from_state_dict(state_dict: dict[str, Tensor]) -> dict:
+def transformer_config_from_state_dict(state_dict: dict) -> dict:
     """Derive ``Ideogram4Transformer2DModel`` constructor args from the weights.
 
-    ``in_channels`` is read from ``input_proj`` and then cross-checked against
-    ``final_layer``: a mismatch means this is a different variant, and building
-    the module anyway would only fail later inside the load.
+    Accepts tensors or plain shape tuples (see ``read_checkpoint_shapes``), with or
+    without a comfy repack's top prefix. ``in_channels`` is read from
+    ``input_proj`` and then cross-checked against ``final_layer``: a mismatch means
+    this is a different variant, and building the module anyway would only fail
+    later inside the load.
     """
+    prefix = _transformer_prefix(state_dict.keys())
+    if prefix is not None:
+        state_dict = {key[len(prefix):]: value for key, value in state_dict.items()}
+
     try:
-        input_proj = state_dict["input_proj.weight"]
-        head_norm = state_dict["layers.0.attention.norm_q.weight"]
-        intermediate = state_dict["layers.0.feed_forward.w1.weight"]
-        adaln_proj = state_dict["adaln_proj.weight"]
-        llm_cond_proj = state_dict["llm_cond_proj.weight"]
-        final_linear = state_dict["final_layer.linear.weight"]
+        input_proj = _shape_of(state_dict["input_proj.weight"])
+        head_norm = _shape_of(state_dict["layers.0.attention.norm_q.weight"])
+        intermediate = _shape_of(state_dict["layers.0.feed_forward.w1.weight"])
+        adaln_proj = _shape_of(state_dict["adaln_proj.weight"])
+        llm_cond_proj = _shape_of(state_dict["llm_cond_proj.weight"])
+        final_linear = _shape_of(state_dict["final_layer.linear.weight"])
     except KeyError as e:
         raise ValueError(f"not an Ideogram transformer checkpoint: missing {e.args[0]}") from None
 
-    emb_dim, weight_in_channels = input_proj.shape
-    head_dim = head_norm.shape[0]
+    emb_dim, weight_in_channels = input_proj
+    head_dim = head_norm[0]
     if emb_dim % head_dim != 0:
         raise ValueError(f"hidden size {emb_dim} is not a multiple of head dim {head_dim}")
 
-    if final_linear.shape[0] != weight_in_channels:
+    if final_linear[0] != weight_in_channels:
         raise ValueError(
-            f"final layer outputs {final_linear.shape[0]} channels but the input projection takes "
+            f"final layer outputs {final_linear[0]} channels but the input projection takes "
             f"{weight_in_channels}"
         )
 
@@ -135,9 +212,9 @@ def transformer_config_from_state_dict(state_dict: dict[str, Tensor]) -> dict:
         "num_layers": num_layers,
         "attention_head_dim": head_dim,
         "num_attention_heads": emb_dim // head_dim,
-        "intermediate_size": intermediate.shape[0],
-        "adaln_dim": adaln_proj.shape[0],
-        "llm_features_dim": llm_cond_proj.shape[1],
+        "intermediate_size": intermediate[0],
+        "adaln_dim": adaln_proj[0],
+        "llm_features_dim": llm_cond_proj[1],
     }
 
 
@@ -199,17 +276,5 @@ def text_encoder_state_dict_to_transformers(state_dict: dict[str, Tensor]) -> di
     base ``Qwen3VLModel`` keeps it under ``language_model.*``; ``lm_head`` has no
     counterpart and is dropped. Keys already in transformers layout pass through.
     """
-    out: dict[str, Tensor] = {}
-    for key, value in state_dict.items():
-        if key.startswith("lm_head."):
-            continue
-
-        renamed = key
-        for comfy_prefix, transformers_prefix in _TEXT_ENCODER_PREFIXES:
-            if key.startswith(comfy_prefix):
-                renamed = transformers_prefix + key[len(comfy_prefix):]
-                break
-
-        out[renamed] = value
-
-    return out
+    key_map = text_encoder_key_plan(state_dict.keys())
+    return {target: state_dict[source] for target, source in key_map.items()}

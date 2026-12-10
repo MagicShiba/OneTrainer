@@ -219,3 +219,23 @@ def dequantize_file(
             out[key] = handle.get_tensor(key)
 
     return out, converted
+
+
+def read_quantization_map(path: str) -> dict[str, tuple[str, dict]]:
+    """``weight key`` -> ``(weight_scale key, marker config)`` for a marked file.
+
+    Reads only the marker blobs, so it costs nothing next to the weights. Used to
+    dequantize one tensor at a time while streaming, instead of materializing the
+    whole file first.
+    """
+    out: dict[str, tuple[str, dict]] = {}
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        keys = set(handle.keys())
+        for prefix in _iter_markers(list(keys)):
+            scale_key = prefix + ".weight_scale"
+            if scale_key not in keys:
+                raise ValueError(f"quantized module {prefix} has no weight_scale")
+            out[prefix + ".weight"] = (
+                scale_key, parse_comfy_quant_marker(handle.get_tensor(prefix + COMFY_QUANT_MARKER)),
+            )
+    return out

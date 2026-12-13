@@ -828,6 +828,8 @@ class GenericTrainer(BaseTrainer):
 
                     prior_pred_indices = [i for i in range(self.config.batch_size)
                                           if ConceptType(batch['concept_type'][i]) == ConceptType.PRIOR_PREDICTION]
+                    prior_model_output_data = None
+                    prior_model_prediction = None
                     if len(prior_pred_indices) > 0 \
                             or (self.config.masked_training
                                 and self.config.masked_prior_preservation_weight > 0
@@ -855,6 +857,10 @@ class GenericTrainer(BaseTrainer):
                     detached_loss = loss.detach()
                     multi.reduce_tensor_mean(detached_loss)
                     accum_loss += detached_loss
+
+                    # Backward has consumed the graph. Release batch/prediction tensors before the optimizer step
+                    # (which may allocate its state on the first update) and before fetching the next batch.
+                    del batch, model_output_data, prior_model_output_data, prior_model_prediction, loss, detached_loss
 
                     if self.__is_update_step(train_progress):
                         if self.config.fused_gradient_reduce:
@@ -907,11 +913,11 @@ class GenericTrainer(BaseTrainer):
 
                         self.one_step_trained = True
 
-                if self.config.validation and multi.is_master():
-                    self.__validate(train_progress)
-
                 train_progress.next_step(self.config.batch_size)
                 self.callbacks.on_update_train_progress(train_progress, current_epoch_length, self.config.epochs)
+
+                if self.config.validation and multi.is_master():
+                    self.__validate(train_progress)
 
                 if self.commands.get_stop_command():
                     report_loss(*accum_loss_exchange.drain())

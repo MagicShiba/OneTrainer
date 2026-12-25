@@ -198,7 +198,7 @@ class IdeogramSampler(BaseModelSampler):
 
             self.model.materialize_only("vae")
 
-            # bn-denormalize the packed latents and unpatchify back to (B, C, H, W) before VAE decode
+            # unscale the packed latents with Ideogram's statistics and unpatchify back to (B, C, H, W) before VAE decode
             latents = self.model.unscale_latents(latent_image)
             latents = self.model.unpatchify_latents(latents, grid_h, grid_w)
 

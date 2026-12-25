@@ -9,6 +9,7 @@ from modules.model.BaseModel import BaseModel
 from modules.module.LoRAModule import LoRAModuleWrapper
 from modules.module.TrainingAdapter import TrainingAdapter
 from modules.util.enum.ModelType import ModelType
+from modules.util.ideogram_latent_norm import get_ideogram_latent_norm
 
 import torch
 from torch import Tensor
@@ -20,7 +21,6 @@ from diffusers import (
     Ideogram4Pipeline,
     Ideogram4Transformer2DModel,
 )
-from diffusers.pipelines.ideogram4.pipeline_ideogram4 import _resolution_aware_mu
 from transformers import Qwen2TokenizerFast, Qwen3VLModel
 
 
@@ -69,6 +69,8 @@ class IdeogramModel(BaseModel):
         self.text_projection_cache = None
         self.empty_text_features = None
         self.empty_projected_text_features = None
+        self._ideogram_latent_shift: Tensor | None = None
+        self._ideogram_latent_scale: Tensor | None = None
 
     def fusion_groups(self) -> list | None:
         # Ideogram4 fuses q/k/v into one qkv Linear per block; everything else in the transformer -- including
@@ -238,27 +240,44 @@ class IdeogramModel(BaseModel):
         latents = latents.permute(0, 5, 1, 3, 2, 4)
         return latents.reshape(b, c, grid_h * 2, grid_w * 2)
 
+    def _get_latent_norm(self, latents: Tensor) -> tuple[Tensor, Tensor]:
+        shift = self._ideogram_latent_shift
+        scale = self._ideogram_latent_scale
+        if (
+                shift is None
+                or scale is None
+                or shift.device != latents.device
+                or shift.dtype != latents.dtype
+        ):
+            shift, scale = get_ideogram_latent_norm()
+            shift = shift.to(device=latents.device, dtype=latents.dtype)
+            scale = scale.to(device=latents.device, dtype=latents.dtype)
+            self._ideogram_latent_shift = shift
+            self._ideogram_latent_scale = scale
+        return shift, scale
+
     def scale_latents(self, latents: Tensor) -> Tensor:
-        # Operates on packed (B, L, C * 4); vae.bn stats are per packed-channel, so (C*4,) broadcasts on the last dim.
-        # Same batch-norm de/normalization as Flux2Model.scale_latents (same AutoencoderKLFlux2), duplicated here only
-        # because that copy uses the unpacked (1, -1, 1, 1) broadcast; matches Ideogram4Pipeline.__call__'s bn scaling.
-        mean = self.vae.bn.running_mean.view(1, 1, -1).to(latents.device, latents.dtype)
-        std = torch.sqrt(
-            self.vae.bn.running_var.view(1, 1, -1) + self.vae.config.batch_norm_eps
-        ).to(latents.device, latents.dtype)
-        return (latents - mean) / std
+        # Ideogram 4.x normalizes raw patchified Flux2 VAE latents with its own
+        # 128 packed-channel statistics, not the Flux2 VAE batch-norm statistics.
+        # patchify_latents() puts channels in (patch_h, patch_w, ae_ch) order, which
+        # matches these per-channel values (broadcast over the last dim).
+        shift, scale = self._get_latent_norm(latents)
+        return (latents - shift) / scale
 
     def unscale_latents(self, latents: Tensor) -> Tensor:
-        mean = self.vae.bn.running_mean.view(1, 1, -1).to(latents.device, latents.dtype)
-        std = torch.sqrt(
-            self.vae.bn.running_var.view(1, 1, -1) + self.vae.config.batch_norm_eps
-        ).to(latents.device, latents.dtype)
-        return latents * std + mean
+        shift, scale = self._get_latent_norm(latents)
+        return latents * scale + shift
 
     def calculate_timestep_shift(self, latent_height: int, latent_width: int) -> float:
-        # Ideogram shifts the flow-matching schedule by a resolution-aware mu (pipeline _resolution_aware_mu, relative to
-        # a 512x512 base). OneTrainer's flow-matching timestep sampling applies a multiplicative shift, which is exp(mu)
-        # (same mu->shift mapping as Ernie). _resolution_aware_mu only depends on the pixel-count ratio, so convert the
-        # latent dims back to pixels (VAE scale factor 8).
-        mu = _resolution_aware_mu(height=latent_height * 8, width=latent_width * 8, base_mu=0.0)
+        # Training-time flow-matching schedule shift (only used when dynamic timestep shifting is enabled).
+        # Match the Ideogram sampling schedule's resolution-aware logit-normal mean, expressed as OneTrainer's
+        # multiplicative shift: logit(sigma) = log(shift) + logit(u), so shift = exp(mu).
+        # Ideogram 4.6 uses mu = 1.25 + 0.25 * log(pixels / 512^2); Ideogram 4 uses
+        # mu = 0.0 + 0.5 * log(pixels / 512^2). Convert the raw VAE latent dims back to pixels (scale factor 8).
+        pixels = (latent_height * 8) * (latent_width * 8)
+        if self.model_type.is_ideogram_4_6():
+            base_mu, alpha = 1.25, 0.25
+        else:
+            base_mu, alpha = 0.0, 0.5
+        mu = base_mu + alpha * math.log(pixels / (512 * 512))
         return math.exp(mu)

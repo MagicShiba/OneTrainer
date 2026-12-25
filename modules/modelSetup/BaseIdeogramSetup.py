@@ -96,8 +96,8 @@ class BaseIdeogramSetup(
             )
             max_text_tokens = text_encoder_output.shape[1]
 
-            # patchify [B, 32, H, W] -> packed (B, num_image_tokens, 128), then bn-normalize in packed space (the
-            # sampler scales the packed sequence the same way).
+            # patchify [B, 32, H, W] -> packed (B, num_image_tokens, 128), then normalize with Ideogram's latent
+            # statistics in packed space (the sampler scales the packed sequence the same way).
             packed_latent_image = model.patchify_latents(latent_image.float())
             scaled_latent_image = model.scale_latents(packed_latent_image)
 
